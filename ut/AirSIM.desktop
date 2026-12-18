@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=AirSIM
+Comment=Local VoWLAN phone and SMS client
+Exec=bin/airsim-ut
+Icon=assets/icon.png
+Terminal=false
+Type=Application
+X-Ubuntu-Touch=true
+X-Ubuntu-Splash-Color=#0d1318

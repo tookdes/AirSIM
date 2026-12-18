@@ -32,3 +32,9 @@ module/module-agent/*.tar.gz
 
 # Local distribution output; upload selected artifacts to Releases, never Git.
 /release-assets/
+
+# Ubuntu Touch local client
+/ut/pkgroot/
+/ut/dist/
+/target/
+*.click

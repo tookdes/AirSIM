@@ -1,0 +1,16 @@
+{
+    "name": "com.tooktang.airsim",
+    "title": "AirSIM",
+    "version": "0.1.2",
+    "description": "Local VoWLAN client for AirSIM: pair an Android phone, place and answer calls, send SMS over the LAN, and read the system address book. No CallKit, APNs, or cloud Relay.",
+    "maintainer": "AirSIM Ubuntu Touch port <maintainers@example.invalid>",
+    "framework": "ubuntu-sdk-16.04",
+    "architecture": "armhf",
+    "hooks": {
+        "AirSIM": {
+            "apparmor": "apparmor/apparmor.json",
+            "desktop": "AirSIM.desktop"
+        }
+    },
+    "icon": "assets/icon.png"
+}

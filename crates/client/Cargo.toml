@@ -1,0 +1,12 @@
+[package]
+name = "airsim-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+airsim-protocol = { path = "../protocol" }
+airsim-audio = { path = "../audio" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
