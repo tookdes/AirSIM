@@ -12,7 +12,7 @@ qmlscene (QML / UITK 1.3)
 airsim-ut (Rust --no-ui)
     pairing   X25519 / AES-GCM / 六位码
     vowlan    HMAC HTTP + 事件长轮询
-    pcm       TCP AIRSIMVWL1 / AIRSIMREADY + 双向 20 ms 帧
+    pcm       TCP AIRSIMVWL1，或新版安卓的通话绑定 AIRSIMVWL2 + AIRSIMREADY
     audio     PulseAudio 48 kHz ↔ 8 kHz s16le
 ```
 
@@ -63,6 +63,11 @@ the shell backgrounds it, add `com.tooktang.airsim_AirSIM` in UT Tweak Tool
 
 There is no PushKit. Incoming ringing while the app is killed or the screen
 is locked is not equivalent to iPhone CallKit.
+
+Protocol notes for Android 0.9.12: incoming calls use wire state `incoming`
+(not `ringing`). New Standalone gateways may advertise `canonical_call_ids`
+and `call_scoped_pcm_version=2`; older phones keep the V1 handshake. Pairing
+saves a verified receipt even if the LAN gateway is still starting.
 
 ## Out of scope (this release)
 

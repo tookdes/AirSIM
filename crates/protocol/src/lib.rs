@@ -1,8 +1,8 @@
 //! VoWLAN HTTP control and manual pairing against the Android gateway.
 
 use airsim_crypto::{
-    base64url_encode, make_nonce, pcm_preface, random_secret, seal_registration, sign_request,
-    verify_dial, verify_direct_route, verify_health,
+    base64url_encode, make_nonce, pcm_call_preface, pcm_preface, random_secret, seal_registration,
+    sign_request, verify_dial, verify_direct_route, verify_health, verify_pairing_ack,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -147,6 +147,11 @@ impl CallRecord {
         self.ended_at.is_some() || self.state == "ended" || self.state == "failed"
     }
 
+    /// Android VoWLAN maps Telecom RINGING to wire state `incoming`, not `ringing`.
+    pub fn is_ringing(&self) -> bool {
+        self.direction == "incoming" && (self.state == "incoming" || self.state == "ringing")
+    }
+
     pub fn display_number(&self) -> String {
         self.number
             .as_deref()
@@ -180,7 +185,9 @@ pub struct AgentEventStatus {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SmsMessage {
+    #[serde(alias = "sms_address")]
     pub sender: String,
+    #[serde(alias = "message")]
     pub content: String,
     pub timestamp: String,
     #[serde(default)]
@@ -223,6 +230,18 @@ pub struct HealthIdentity {
     pub identity_proof: Option<String>,
     #[serde(default)]
     pub canonical_call_ids: Option<bool>,
+    #[serde(default)]
+    pub call_scoped_pcm_version: Option<i64>,
+}
+
+impl HealthIdentity {
+    pub fn scoped_pcm(&self) -> bool {
+        self.call_scoped_pcm_version == Some(2)
+    }
+
+    pub fn owned_dial(&self) -> bool {
+        self.canonical_call_ids == Some(true)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -327,17 +346,18 @@ impl SignedClient {
         if !identity.ok {
             return Err(ProtocolError::msg("健康检查失败"));
         }
-        let agent_id = identity
-            .agent_id
-            .as_deref()
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| ProtocolError::msg("健康检查缺少 agent_id"))?;
-        let proof = identity
-            .identity_proof
-            .as_deref()
-            .ok_or_else(|| ProtocolError::msg("健康检查缺少身份签名"))?;
-        if !verify_health(&self.credential.secret, proof, &response.nonce, agent_id) {
-            return Err(ProtocolError::msg("健康检查身份签名无效"));
+        let modern = identity.scoped_pcm() || identity.owned_dial();
+        let agent_id = identity.agent_id.as_deref().filter(|v| !v.is_empty());
+        if let Some(proof) = identity.identity_proof.as_deref().filter(|v| !v.is_empty()) {
+            let agent_id = agent_id.ok_or_else(|| ProtocolError::msg("健康检查缺少 agent_id"))?;
+            if !verify_health(&self.credential.secret, proof, &response.nonce, agent_id) {
+                return Err(ProtocolError::msg("健康检查身份签名无效"));
+            }
+        } else if modern {
+            return Err(ProtocolError::msg("健康检查缺少身份签名"));
+        }
+        if modern && agent_id.is_none() {
+            return Err(ProtocolError::msg("健康检查缺少 agent_id"));
         }
         Ok(identity)
     }
@@ -395,6 +415,26 @@ impl SignedClient {
                 }
             }
         }
+    }
+
+    pub fn dial(
+        &self,
+        number: &str,
+        owned: bool,
+        expected_agent: &str,
+    ) -> Result<Option<(String, String)>, ProtocolError> {
+        if owned {
+            let operation_id = uuid::Uuid::new_v4().to_string().to_lowercase();
+            return self
+                .dial_owned(number, &operation_id, expected_agent)
+                .map(Some);
+        }
+        self.post_json(
+            "/api/calls/dial",
+            &json!({ "number": number }),
+            Duration::from_secs(15),
+        )?;
+        Ok(None)
     }
 
     pub fn dial_owned(
@@ -505,9 +545,51 @@ impl SignedClient {
         Ok(value.get("sent").and_then(|v| v.as_bool()).unwrap_or(true))
     }
 
+    pub fn ack_sms(&self, ids: &[String]) -> Result<(), ProtocolError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.post_json(
+            "/api/sms/ack",
+            &json!({ "ids": ids }),
+            Duration::from_secs(5),
+        )?;
+        Ok(())
+    }
+
+    pub fn confirm_active(&self, backend_id: &str, android_id: &str) -> Result<bool, ProtocolError> {
+        let status = self.call_status()?;
+        Ok(match status.active {
+            Some(call) => {
+                call.id == backend_id
+                    && call.android_id.as_deref() == Some(android_id)
+                    && call.state == "active"
+                    && !call.is_terminal()
+            }
+            None => false,
+        })
+    }
+
     pub fn pcm_handshake_line(&self) -> Result<String, ProtocolError> {
         let nonce = make_nonce()?;
         Ok(pcm_preface(&self.credential.secret, self.credential.now(), &nonce))
+    }
+
+    pub fn pcm_call_handshake_line(
+        &self,
+        agent_id: &str,
+        backend_id: &str,
+        android_id: &str,
+    ) -> Result<String, ProtocolError> {
+        let nonce = make_nonce()?;
+        Ok(pcm_call_preface(
+            &self.credential.secret,
+            self.credential.now(),
+            &nonce,
+            agent_id,
+            backend_id,
+            android_id,
+        )?)
     }
 }
 
@@ -515,7 +597,7 @@ impl SignedClient {
 pub struct PairingResult {
     pub agent_id: String,
     pub device_name: Option<String>,
-    pub endpoint: Endpoint,
+    pub endpoint: Option<Endpoint>,
     pub credential: Credential,
 }
 
@@ -527,6 +609,8 @@ struct SessionInfo {
     server_public_key: String,
     expires_at: f64,
     server_time: Option<f64>,
+    #[serde(default)]
+    capabilities: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -537,6 +621,8 @@ struct ClaimResponse {
     pcm_port: Option<u16>,
     route_proof: Option<String>,
     #[serde(default)]
+    registration_proof: Option<String>,
+    #[serde(default)]
     android_device_name: Option<String>,
     #[serde(default)]
     device_name: Option<String>,
@@ -546,6 +632,7 @@ pub fn pair_manually(
     host: &str,
     pairing_port: u16,
     code: &str,
+    pairing_client_id: Option<&str>,
 ) -> Result<PairingResult, ProtocolError> {
     if !permits_direct_ipv4(host) {
         return Err(ProtocolError::msg("请填写私网 IPv4 或 Tailscale 地址"));
@@ -590,12 +677,24 @@ pub fn pair_manually(
         return Err(ProtocolError::msg("配对窗口已过期"));
     }
     let secret = random_secret()?;
+    let send_client_id = pairing_client_id
+        .filter(|id| id.len() == 36)
+        .filter(|_| {
+            info.capabilities
+                .as_ref()
+                .and_then(|v| v.get("pairing_client_id"))
+                .and_then(|v| v.as_i64())
+                == Some(1)
+        });
     let encoded_secret = base64url_encode(&secret);
-    let registration = json!({
+    let mut registration = json!({
         "cloud_enabled": false,
         "local_mode": true,
         "vowlan_secret": encoded_secret,
     });
+    if let Some(id) = send_client_id {
+        registration["pairing_client_id"] = json!(id);
+    }
     let registration_bytes = serde_json::to_vec(&registration)?;
     let (client_public, sealed) =
         seal_registration(&registration_bytes, &public, &info.session_id, code)?;
@@ -635,32 +734,47 @@ pub fn pair_manually(
     let agent_id = response
         .agent_id
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| ProtocolError::msg("直连网关未就绪"))?;
-    let control_port = response
-        .control_port
-        .ok_or_else(|| ProtocolError::msg("直连网关未就绪"))?;
-    let pcm_port = response
-        .pcm_port
-        .ok_or_else(|| ProtocolError::msg("直连网关未就绪"))?;
-    let proof = response
-        .route_proof
-        .ok_or_else(|| ProtocolError::msg("直连网关未就绪"))?;
-    if !verify_direct_route(
-        &secret,
-        &proof,
-        &info.session_id,
-        &client_key,
-        &agent_id,
-        control_port,
-        pcm_port,
-    ) {
+        .ok_or_else(|| ProtocolError::msg("配对成功但未返回设备身份"))?;
+    if let Some(ack) = response.registration_proof.as_deref().filter(|v| !v.is_empty()) {
+        if !verify_pairing_ack(
+            &secret,
+            ack,
+            &info.session_id,
+            &client_key,
+            &agent_id,
+            &registration_bytes,
+        ) {
+            return Err(ProtocolError::msg("配对回执签名无效"));
+        }
+    }
+    let route_ok = match (response.control_port, response.pcm_port, response.route_proof.as_deref()) {
+        (Some(control_port), Some(pcm_port), Some(proof))
+            if control_port >= 1024 && pcm_port >= 1024 =>
+        {
+            verify_direct_route(
+                &secret,
+                proof,
+                &info.session_id,
+                &client_key,
+                &agent_id,
+                control_port,
+                pcm_port,
+            )
+            .then_some((control_port, pcm_port))
+        }
+        _ => None,
+    };
+    if route_ok.is_none() && !(send_client_id.is_some() && response.registration_proof.is_some()) {
         return Err(ProtocolError::msg("直连网关签名无效"));
     }
     let clock_offset = info.server_time.map(|ms| ms / 1000.0 - now).unwrap_or(0.0);
     Ok(PairingResult {
         agent_id,
         device_name: response.device_name.or(response.android_device_name),
-        endpoint: Endpoint::parse(host, control_port, pcm_port)?,
+        endpoint: match route_ok {
+            Some((control_port, pcm_port)) => Some(Endpoint::parse(host, control_port, pcm_port)?),
+            None => None,
+        },
         credential: Credential::new(secret, clock_offset),
     })
 }
@@ -771,6 +885,24 @@ mod tests {
         assert!(!permits_direct_ipv4("8.8.8.8"));
         assert!(!permits_direct_ipv4("127.0.0.1"));
         assert!(!permits_direct_ipv4("example.com"));
+    }
+
+    #[test]
+    fn incoming_wire_state_is_ringing() {
+        let call = CallRecord {
+            id: "c1".into(),
+            index: 1,
+            direction: "incoming".into(),
+            state: "incoming".into(),
+            number: Some("10086".into()),
+            missed: false,
+            android_id: Some("and".into()),
+            started_at: None,
+            updated_at: None,
+            ended_at: None,
+        };
+        assert!(call.is_ringing());
+        assert!(!call.is_terminal());
     }
 
     #[test]

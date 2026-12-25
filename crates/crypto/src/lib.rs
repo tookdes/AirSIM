@@ -157,6 +157,65 @@ pub fn pcm_preface(secret: &[u8], timestamp: i64, nonce: &str) -> String {
     format!("AIRSIMVWL1 {timestamp} {nonce} {signature}\n")
 }
 
+fn valid_binding_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.trim() == value
+        && !value.chars().any(|c| c.is_control())
+}
+
+/// Call-scoped PCM preface used when Android advertises `call_scoped_pcm_version=2`.
+/// Binding body is standard Base64; nonce and signature stay Base64URL.
+pub fn pcm_call_preface(
+    secret: &[u8],
+    timestamp: i64,
+    nonce: &str,
+    agent_id: &str,
+    backend_id: &str,
+    android_id: &str,
+) -> Result<String, CryptoError> {
+    if !valid_binding_id(agent_id) || !valid_binding_id(backend_id) || !valid_binding_id(android_id) {
+        return Err(CryptoError::InvalidInput);
+    }
+    let binding = format!("{agent_id}\n{backend_id}\n{android_id}");
+    let signature = sign_request(secret, "PCM", "/v2/pcm/call", binding.as_bytes(), timestamp, nonce);
+    let line = format!(
+        "AIRSIMVWL2 {timestamp} {nonce} {signature} {}\n",
+        STANDARD.encode(binding.as_bytes())
+    );
+    if line.len() > 1024 {
+        return Err(CryptoError::InvalidInput);
+    }
+    Ok(line)
+}
+
+pub fn pairing_ack_message(
+    session_id: &str,
+    client_key: &str,
+    agent_id: &str,
+    registration: &[u8],
+) -> String {
+    format!(
+        "AIRSIM-PAIR-ACK1\n{session_id}\n{client_key}\n{agent_id}\n{}",
+        sha256_hex(registration)
+    )
+}
+
+pub fn verify_pairing_ack(
+    secret: &[u8],
+    proof: &str,
+    session_id: &str,
+    client_key: &str,
+    agent_id: &str,
+    registration: &[u8],
+) -> bool {
+    verify_hmac(
+        secret,
+        proof,
+        &pairing_ack_message(session_id, client_key, agent_id, registration),
+    )
+}
+
 pub fn random_bytes(len: usize) -> Result<Vec<u8>, CryptoError> {
     let rng = SystemRandom::new();
     let mut out = vec![0u8; len];
@@ -244,6 +303,8 @@ fn aes_gcm_seal(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
 
     #[test]
     fn hmac_matches_android_fixture() {
@@ -285,6 +346,26 @@ mod tests {
         assert!(verify_direct_route(
             &secret, &route, "sess", "ckey", "agent-1", 18080, 18081
         ));
+        let ack = pairing_ack_message("sess", "ckey", "agent-1", b"{}");
+        let proof = hmac_sha256_b64url(&secret, &ack);
+        assert!(verify_pairing_ack(&secret, &proof, "sess", "ckey", "agent-1", b"{}"));
+        assert!(!verify_pairing_ack(
+            &secret, &proof, "sess", "ckey", "other", b"{}"
+        ));
+    }
+
+    #[test]
+    fn v2_pcm_preface_binds_call_identity() {
+        let secret = [3u8; 32];
+        let line = pcm_call_preface(&secret, 1_789_090_000, "nonce-1", "agent", "back", "and").unwrap();
+        assert!(line.starts_with("AIRSIMVWL2 "));
+        assert!(line.ends_with('\n'));
+        assert!(line.len() <= 1024);
+        let fields: Vec<&str> = line.trim_end().split(' ').collect();
+        assert_eq!(fields.len(), 5);
+        let body = STANDARD.decode(fields[4]).unwrap();
+        assert_eq!(body, b"agent\nback\nand");
+        assert!(pcm_call_preface(&secret, 1, "n", "bad\nid", "b", "c").is_err());
     }
 
     #[test]

@@ -10,8 +10,8 @@ Page {
     header: Item { visible: false; height: 0 }
 
     readonly property bool inCall: !!(page.appRoot && page.appRoot.call)
-    readonly property bool ringing: inCall && page.appRoot.call.state === "ringing"
-            && page.appRoot.call.direction === "incoming"
+    readonly property bool ringing: inCall && page.appRoot.call.direction === "incoming"
+            && (page.appRoot.call.state === "incoming" || page.appRoot.call.state === "ringing")
 
     Rectangle { anchors.fill: parent; color: "#0d1318" }
 

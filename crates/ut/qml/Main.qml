@@ -173,8 +173,8 @@ MainView {
         visible: !!(root.call)
         z: 30
         color: "#0d1318"
-        readonly property bool ringing: root.call && root.call.state === "ringing"
-                && root.call.direction === "incoming"
+        readonly property bool ringing: root.call && root.call.direction === "incoming"
+                && (root.call.state === "incoming" || root.call.state === "ringing")
         Column {
             anchors.centerIn: parent
             width: parent.width - units.gu(6)
@@ -222,6 +222,32 @@ MainView {
                         radius: height / 2
                         color: "#e24b4a"
                         Label { anchors.centerIn: parent; text: T.tr(root, "拒接"); color: "#ffffff" }
+                    }
+                }
+            }
+            Grid {
+                anchors.horizontalCenter: parent.horizontalCenter
+                columns: 3
+                columnSpacing: units.gu(1)
+                rowSpacing: units.gu(1)
+                visible: !parent.parent.ringing
+                Repeater {
+                    model: ["1","2","3","4","5","6","7","8","9","*","0","#"]
+                    AbstractButton {
+                        objectName: "rootDtmf" + modelData
+                        width: units.gu(8)
+                        height: units.gu(5)
+                        onClicked: Api.post("/dtmf", { digit: modelData }, function () {})
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: units.gu(1)
+                            color: "#151f27"
+                            Label {
+                                anchors.centerIn: parent
+                                text: modelData
+                                color: "#edf2f5"
+                            }
+                        }
                     }
                 }
             }
