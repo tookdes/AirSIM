@@ -20,6 +20,7 @@ iOS/build/
 *.p8
 *.mobileprovision
 *.pem
+!iOS6/Resources/cacert.pem
 *.key
 *.db
 push-relay-worker/node_modules/

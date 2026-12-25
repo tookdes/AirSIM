@@ -1,0 +1,358 @@
+#import "ASSMSViewControllers.h"
+#import "ASLocalHistoryStore.h"
+#import "ASContactStore.h"
+#import "ASAppController.h"
+#import "ASVoWLANClient.h"
+
+#pragma mark - ASSMSListViewController
+
+@interface ASSMSListViewController () <UIAlertViewDelegate> {
+    NSArray *_threads;
+}
+@end
+
+@implementation ASSMSListViewController
+
+- (instancetype)init {
+    self = [super initWithStyle:UITableViewStylePlain];
+    if (self) {
+        self.title = @"短信";
+    }
+    return self;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor whiteColor];
+    self.tableView.backgroundColor = [UIColor whiteColor];
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"同步"
+                                                                             style:UIBarButtonItemStylePlain
+                                                                            target:self
+                                                                            action:@selector(onSyncSMS)];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCompose
+                                                                                           target:self
+                                                                                           action:@selector(onNewSMS)];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reloadData) name:ASAppSMSDidUpdateNotification object:nil];
+    [self reloadData];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:ASAppSMSDidUpdateNotification object:nil];
+}
+
+- (void)reloadData {
+    _threads = [[ASLocalHistoryStore sharedStore] smsThreads];
+    [self.tableView reloadData];
+}
+
+- (void)onSyncSMS {
+    [[ASVoWLANClient sharedClient] fetchSMSWithCompletion:^(NSArray *messages, NSError *error) {
+        (void)error;
+        if (messages.count > 0) {
+            [[ASLocalHistoryStore sharedStore] mergeIncomingSMSMessages:messages];
+            [self reloadData];
+        }
+    }];
+}
+
+- (void)onNewSMS {
+    UIAlertView *av = [[UIAlertView alloc] initWithTitle:@"新建短信"
+                                                 message:@"请输入收件人手机号："
+                                                delegate:self
+                                       cancelButtonTitle:@"取消"
+                                       otherButtonTitles:@"打开对话", nil];
+    av.alertViewStyle = UIAlertViewStylePlainTextInput;
+    [av textFieldAtIndex:0].keyboardType = UIKeyboardTypePhonePad;
+    [av show];
+}
+
+- (void)alertView:(UIAlertView *)alertView clickedButtonAtIndex:(NSInteger)buttonIndex {
+    if (buttonIndex == alertView.cancelButtonIndex) return;
+    NSString *num = [[[alertView textFieldAtIndex:0] text] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (num.length == 0) return;
+    ASSMSChatViewController *chat = [[ASSMSChatViewController alloc] initWithSender:num];
+    [self.navigationController pushViewController:chat animated:YES];
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return (NSInteger)_threads.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    static NSString *cid = @"SMSThreadCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cid];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:cid];
+    }
+    NSDictionary *t = _threads[(NSUInteger)indexPath.row];
+    NSString *sender = t[@"sender"] ?: @"";
+    ASSMSMessage *latest = t[@"latest"];
+
+    cell.textLabel.text = [[ASContactStore sharedStore] displayNameForNumber:sender];
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@",
+                                 [ASDateParser shortTimeString:latest.timestamp],
+                                 latest.content ?: @""];
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSDictionary *t = _threads[(NSUInteger)indexPath.row];
+    NSString *sender = t[@"sender"];
+    if (sender.length == 0) return;
+    ASSMSChatViewController *chat = [[ASSMSChatViewController alloc] initWithSender:sender];
+    [self.navigationController pushViewController:chat animated:YES];
+}
+
+// Q14: Chinese delete button title
+- (NSString *)tableView:(UITableView *)tableView titleForDeleteConfirmationButtonForRowAtIndexPath:(NSIndexPath *)indexPath {
+    (void)tableView; (void)indexPath;
+    return @"删除";
+}
+
+- (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)editingStyle forRowAtIndexPath:(NSIndexPath *)indexPath {
+    (void)tableView;
+    if (editingStyle == UITableViewCellEditingStyleDelete) {
+        NSDictionary *t = _threads[(NSUInteger)indexPath.row];
+        NSString *sender = t[@"sender"];
+        if (sender.length > 0) {
+            [[ASLocalHistoryStore sharedStore] deleteSMSThreadForSender:sender];
+            [self reloadData];
+        }
+    }
+}
+
+@end
+
+#pragma mark - ASSMSChatViewController
+
+@interface ASSMSChatViewController () <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate> {
+    NSString *_sender;
+    NSArray *_messages;
+    UITableView *_tableView;
+    UIView *_inputBar;
+    UITextField *_textField;
+    UIButton *_sendButton;
+}
+@end
+
+@implementation ASSMSChatViewController
+
+- (instancetype)initWithSender:(NSString *)sender {
+    self = [super init];
+    if (self) {
+        _sender = [sender copy];
+        self.title = [[ASContactStore sharedStore] displayNameForNumber:sender];
+        self.hidesBottomBarWhenPushed = YES;
+    }
+    return self;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor whiteColor];
+
+    CGFloat w = self.view.bounds.size.width;
+    CGFloat h = self.view.bounds.size.height;
+    CGFloat barH = 44.0f;
+
+    _tableView = [[UITableView alloc] initWithFrame:CGRectMake(0, 0, w, h - barH) style:UITableViewStylePlain];
+    _tableView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _tableView.backgroundColor = [UIColor whiteColor];
+    _tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
+    _tableView.dataSource = self;
+    _tableView.delegate = self;
+    [self.view addSubview:_tableView];
+
+    _inputBar = [[UIView alloc] initWithFrame:CGRectMake(0, h - barH, w, barH)];
+    _inputBar.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+    _inputBar.backgroundColor = [UIColor colorWithWhite:0.95 alpha:1.0];
+
+    _textField = [[UITextField alloc] initWithFrame:CGRectMake(8, 7, w - 82, 30)];
+    _textField.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    _textField.borderStyle = UITextBorderStyleRoundedRect;
+    _textField.placeholder = @"输入短信内容…";
+    _textField.returnKeyType = UIReturnKeySend;
+    _textField.delegate = self;
+    [_inputBar addSubview:_textField];
+
+    _sendButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+    _sendButton.frame = CGRectMake(w - 66, 7, 58, 30);
+    _sendButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+    [_sendButton setTitle:@"发送" forState:UIControlStateNormal];
+    [_sendButton addTarget:self action:@selector(onSend) forControlEvents:UIControlEventTouchUpInside];
+    [_inputBar addSubview:_sendButton];
+
+    [self.view addSubview:_inputBar];
+
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"呼叫"
+                                                                              style:UIBarButtonItemStylePlain
+                                                                             target:self
+                                                                             action:@selector(onCallSender)];
+    [self reloadMessages];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reloadMessages) name:ASAppSMSDidUpdateNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onKeyboardWillShow:) name:UIKeyboardWillShowNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onKeyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)reloadMessages {
+    _messages = [[ASLocalHistoryStore sharedStore] messagesForSender:_sender];
+    [_tableView reloadData];
+    if (_messages.count > 0) {
+        NSIndexPath *last = [NSIndexPath indexPathForRow:(NSInteger)_messages.count - 1 inSection:0];
+        [_tableView scrollToRowAtIndexPath:last atScrollPosition:UITableViewScrollPositionBottom animated:NO];
+    }
+}
+
+- (void)onKeyboardWillShow:(NSNotification *)n {
+    CGRect kb = [n.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    CGRect localKB = [self.view convertRect:kb fromView:nil];
+    CGFloat kh = self.view.bounds.size.height - localKB.origin.y;
+    if (kh < 0) kh = 0;
+    CGFloat barH = 44.0f;
+    CGFloat w = self.view.bounds.size.width;
+    CGFloat h = self.view.bounds.size.height;
+    [UIView animateWithDuration:0.25 animations:^{
+        _tableView.frame = CGRectMake(0, 0, w, h - barH - kh);
+        _inputBar.frame = CGRectMake(0, h - barH - kh, w, barH);
+    }];
+}
+
+- (void)onKeyboardWillHide:(NSNotification *)n {
+    (void)n;
+    CGFloat barH = 44.0f;
+    CGFloat w = self.view.bounds.size.width;
+    CGFloat h = self.view.bounds.size.height;
+    [UIView animateWithDuration:0.25 animations:^{
+        _tableView.frame = CGRectMake(0, 0, w, h - barH);
+        _inputBar.frame = CGRectMake(0, h - barH, w, barH);
+    }];
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    (void)textField;
+    [self onSend];
+    return YES;
+}
+
+- (void)onSend {
+    NSString *text = [_textField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (text.length == 0) return;
+    _sendButton.enabled = NO;
+    [[ASAppController sharedController] sendSMSTo:_sender message:text simAccount:nil completion:^(NSError *error) {
+        _sendButton.enabled = YES;
+        if (error) {
+            UIAlertView *av = [[UIAlertView alloc] initWithTitle:@"发送失败"
+                                                         message:error.localizedDescription
+                                                        delegate:nil
+                                               cancelButtonTitle:@"确定"
+                                               otherButtonTitles:nil];
+            [av show];
+        } else {
+            _textField.text = @"";
+            [self reloadMessages];
+        }
+    }];
+}
+
+- (void)onCallSender {
+    [[ASAppController sharedController] dialNumber:_sender simAccount:nil completion:nil];
+}
+
+#pragma mark - Table DataSource & Bubble Layout (Q13 Clean Reuse)
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return (NSInteger)_messages.count;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    ASSMSMessage *m = _messages[(NSUInteger)indexPath.row];
+    NSString *txt = m.content ?: @"";
+    CGFloat maxW = tableView.bounds.size.width * 0.72f - 20.0f;
+    CGSize sz = [txt sizeWithFont:[UIFont systemFontOfSize:15]
+                constrainedToSize:CGSizeMake(maxW, 2000.0f)
+                    lineBreakMode:NSLineBreakByWordWrapping];
+    return MAX(46.0f, sz.height + 34.0f);
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    static NSString *cid = @"BubbleCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cid];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:cid];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    }
+    // Q13: Remove dynamically added subviews cleanly before configuring
+    for (UIView *sub in [cell.contentView.subviews copy]) {
+        [sub removeFromSuperview];
+    }
+
+    ASSMSMessage *m = _messages[(NSUInteger)indexPath.row];
+    NSString *txt = m.content ?: @"";
+    CGFloat maxW = tableView.bounds.size.width * 0.72f;
+    CGSize sz = [txt sizeWithFont:[UIFont systemFontOfSize:15]
+                constrainedToSize:CGSizeMake(maxW - 20.0f, 2000.0f)
+                    lineBreakMode:NSLineBreakByWordWrapping];
+
+    CGFloat bubbleW = MAX(60.0f, sz.width + 20.0f);
+    CGFloat bubbleH = sz.height + 16.0f;
+    CGFloat x = m.isOutgoing ? (tableView.bounds.size.width - bubbleW - 12.0f) : 12.0f;
+
+    UIView *bubble = [[UIView alloc] initWithFrame:CGRectMake(x, 4.0f, bubbleW, bubbleH)];
+    bubble.layer.cornerRadius = 10.0f;
+    bubble.backgroundColor = m.isOutgoing
+        ? [UIColor colorWithRed:0.18 green:0.56 blue:0.92 alpha:1.0]
+        : [UIColor colorWithWhite:0.92 alpha:1.0];
+
+    UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(10.0f, 8.0f, bubbleW - 20.0f, sz.height)];
+    lbl.backgroundColor = [UIColor clearColor];
+    lbl.numberOfLines = 0;
+    lbl.font = [UIFont systemFontOfSize:15];
+    lbl.textColor = m.isOutgoing ? [UIColor whiteColor] : [UIColor blackColor];
+    lbl.text = txt;
+    [bubble addSubview:lbl];
+    [cell.contentView addSubview:bubble];
+
+    UILabel *ts = [[UILabel alloc] initWithFrame:CGRectMake(x, bubbleH + 6.0f, bubbleW, 12.0f)];
+    ts.backgroundColor = [UIColor clearColor];
+    ts.font = [UIFont systemFontOfSize:10];
+    ts.textColor = [UIColor grayColor];
+    ts.textAlignment = m.isOutgoing ? NSTextAlignmentRight : NSTextAlignmentLeft;
+    ts.text = [ASDateParser shortTimeString:m.timestamp];
+    [cell.contentView addSubview:ts];
+
+    return cell;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForDeleteConfirmationButtonForRowAtIndexPath:(NSIndexPath *)indexPath {
+    (void)tableView; (void)indexPath;
+    return @"删除";
+}
+
+- (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)editingStyle forRowAtIndexPath:(NSIndexPath *)indexPath {
+    (void)tableView;
+    if (editingStyle == UITableViewCellEditingStyleDelete) {
+        ASSMSMessage *m = _messages[(NSUInteger)indexPath.row];
+        [[ASLocalHistoryStore sharedStore] deleteSMSMessage:m];
+        [self reloadMessages];
+    }
+}
+
+@end

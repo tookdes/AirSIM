@@ -1,0 +1,9 @@
+Package: com.airsim.ios6
+Name: AirSIM (iOS 6)
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: AirSIM full-featured iOS 6 (ARMv7) client supporting VoWLAN, VoBLE, Cloud Relay, and TLS direct connections.
+Maintainer: AirSIM
+Author: AirSIM
+Section: Networking
+Depends: firmware (>= 6.0)
