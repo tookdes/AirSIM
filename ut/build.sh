@@ -20,6 +20,7 @@ fi
 
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
 export CARGO_INCREMENTAL=0
+export CARGO_TARGET_DIR="$REPO_ROOT/target"
 export CARGO_PROFILE_DEV_DEBUG=0
 export CARGO_PROFILE_TEST_DEBUG=0
 export CARGO_PROFILE_RELEASE_LTO=off
@@ -28,16 +29,16 @@ echo "== cargo build (release) =="
 cd "$REPO_ROOT"
 if [ "${1:-}" != "--skip-tests" ]; then
     echo "== crate tests =="
-    cargo test -p airsim-crypto -p airsim-protocol -p airsim-audio -p airsim-client -p ut
+    cargo test --release --locked -p airsim-crypto -p airsim-protocol -p airsim-audio -p airsim-client -p ut
 fi
-cargo build --release -p ut
+cargo build --release --locked -p ut
 
 BIN="$REPO_ROOT/target/release/airsim-ut"
 [ -f "$BIN" ] || { echo "binary missing: $BIN" >&2; exit 1; }
 
 echo "== assemble package tree =="
 QML_SRC="$REPO_ROOT/crates/ut/qml"
-rm -rf "$STAGE" "$DIST"
+rm -rf "$STAGE"
 mkdir -p "$STAGE/bin" "$STAGE/qml" "$STAGE/assets" "$STAGE/apparmor" "$DIST"
 cp "$BIN" "$STAGE/bin/airsim-ut"
 chmod 755 "$STAGE/bin/airsim-ut"
@@ -64,6 +65,13 @@ done
 python3 - "$STAGE/manifest.json" <<'EOF'
 import json, sys, os
 m = json.load(open(sys.argv[1]))
+with open(os.path.join(os.path.dirname(sys.argv[1]), 'bin/airsim-ut'), 'rb') as binary:
+    header = binary.read(52)
+# ELF32 little-endian, EM_ARM, EF_ARM_ABI_FLOAT_HARD.
+if (len(header) != 52 or header[:6] != b'\x7fELF\x01\x01'
+        or header[18:20] != b'\x28\x00'
+        or (int.from_bytes(header[36:40], 'little') & 0x600) != 0x400):
+    sys.exit('staged binary is not armhf')
 assert m["architecture"] == "armhf", m["architecture"]
 assert m["framework"].startswith("ubuntu-sdk-16.04"), m["framework"]
 for hook, kinds in m["hooks"].items():
@@ -73,9 +81,15 @@ print("manifest OK:", m["name"], m["version"], m["architecture"], m["framework"]
 EOF
 
 echo "== click build =="
-( cd "$DIST" && click build "$STAGE" )
-CLICK=$(ls "$DIST"/com.tooktang.airsim_*.click | head -1)
+OUT=$(mktemp -d "$DIST/.build.XXXXXX")
+trap 'rm -rf "$OUT"' EXIT
+( cd "$OUT" && click build "$STAGE" )
+set -- "$OUT"/com.tooktang.airsim_*_armhf.click
+[ "$#" -eq 1 ] && [ -s "$1" ] || { echo 'expected one armhf click' >&2; exit 1; }
+CLICK=$1
+click info "$CLICK" | python3 -c 'import json,sys; m=json.load(sys.stdin); expected=json.load(open(sys.argv[1])); assert all(m[k]==expected[k] for k in ("name","version","architecture","hooks"))' "$STAGE/manifest.json"
 if ! click verify "$CLICK"; then
     echo "WARN: click verify failed (expected for unsigned local builds)" >&2
 fi
-echo "built $CLICK"
+mv -f "$CLICK" "$DIST/"
+echo "built $DIST/${CLICK##*/}"

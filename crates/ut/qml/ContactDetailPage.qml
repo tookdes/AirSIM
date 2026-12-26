@@ -43,16 +43,7 @@ Page {
                         objectName: "contactCallButton"
                         width: units.gu(12)
                         height: units.gu(4.5)
-                        onClicked: {
-                            Api.post("/dial-number", { number: modelData }, function () {
-                                page.appRoot.refreshState(function () {
-                                    Api.post("/dial", {}, function () {
-                                        page.appRoot.showTab("dial")
-                                        page.appRoot.refreshState()
-                                    })
-                                })
-                            })
-                        }
+                        onClicked: page.appRoot.dial(modelData)
                         Rectangle {
                             anchors.fill: parent
                             radius: units.gu(1)

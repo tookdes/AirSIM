@@ -84,6 +84,7 @@ impl Api {
                     uuid::Uuid::new_v4().simple()
                 )
             });
+        let dump_tree = dump_tree && app.snapshot()["mock"] == true;
         Self {
             app,
             hub: Arc::new(ChangeHub::default()),
@@ -122,6 +123,11 @@ impl Api {
         };
         let port = listener.local_addr()?.port();
         let me = Arc::clone(self);
+        let media = Arc::clone(&me.app);
+        std::thread::spawn(move || loop {
+            media.pump();
+            std::thread::sleep(Duration::from_millis(150));
+        });
         std::thread::spawn({
             let app = Arc::clone(&me.app);
             let hub = Arc::clone(&me.hub);
@@ -203,13 +209,20 @@ impl Api {
             })
         };
         let ok = |v: serde_json::Value| (200u16, v);
-        self.app.pump();
+        let complete = |result: Result<(), String>| match result {
+            Ok(()) => {
+                self.hub.bump();
+                ok(json!({"ok":true}))
+            }
+            Err(e) => http_error(400, &e),
+        };
 
         match (method, segs.as_slice()) {
             ("GET", ["state"]) => {
+                let seq = self.hub.current();
                 let mut snap = self.app.snapshot();
                 if let Some(obj) = snap.as_object_mut() {
-                    obj.insert("seq".into(), json!(self.hub.current()));
+                    obj.insert("seq".into(), json!(seq));
                     obj.insert("dumpTree".into(), json!(self.dump_tree));
                 }
                 ok(snap)
@@ -260,7 +273,11 @@ impl Api {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let port = value.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                let port = value
+                    .get("port")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|p| u16::try_from(p).ok())
+                    .unwrap_or(0);
                 let code = value
                     .get("code")
                     .and_then(|v| v.as_str())
@@ -274,88 +291,34 @@ impl Api {
                     Err(e) => http_error(400, &e),
                 }
             }
-            ("POST", ["unpair"]) => {
-                self.app.unpair();
-                self.hub.bump();
-                ok(json!({ "ok": true }))
-            }
+            ("POST", ["unpair"]) => complete(self.app.unpair()),
             ("POST", ["refresh"]) => {
                 self.app.refresh();
                 self.hub.bump();
                 ok(json!({ "ok": true }))
             }
-            ("POST", ["dial"]) => match self.app.dial() {
-                Ok(()) => {
-                    self.hub.bump();
-                    ok(json!({ "ok": true }))
-                }
-                Err(e) => http_error(400, &e),
-            },
-            ("POST", ["answer"]) => match self.app.answer() {
-                Ok(()) => {
-                    self.hub.bump();
-                    ok(json!({ "ok": true }))
-                }
-                Err(e) => http_error(400, &e),
-            },
-            ("POST", ["reject"]) => match self.app.reject() {
-                Ok(()) => {
-                    self.hub.bump();
-                    ok(json!({ "ok": true }))
-                }
-                Err(e) => http_error(400, &e),
-            },
-            ("POST", ["hangup"]) => match self.app.hangup() {
-                Ok(()) => {
-                    self.hub.bump();
-                    ok(json!({ "ok": true }))
-                }
-                Err(e) => http_error(400, &e),
-            },
-            ("POST", ["dtmf"]) => {
-                let digit = match json_field(body, "digit") {
-                    Ok(v) => v,
-                    Err(e) => return http_error(400, &e),
-                };
-                match self.app.dtmf(&digit) {
-                    Ok(()) => {
-                        self.hub.bump();
-                        ok(json!({ "ok": true }))
-                    }
-                    Err(e) => http_error(400, &e),
-                }
+            ("POST", ["dial"]) => {
+                complete(json_field(body, "number").and_then(|n| self.app.dial(&n)))
             }
-            ("POST", ["mute"]) => {
-                let value: serde_json::Value = match serde_json::from_str(body) {
-                    Ok(v) => v,
-                    Err(e) => return http_error(400, &format!("invalid JSON: {e}")),
-                };
-                let Some(muted) = value.get("value").and_then(|v| v.as_bool()) else {
-                    return http_error(400, "value must be a boolean");
-                };
-                match self.app.set_muted(muted) {
-                    Ok(()) => {
-                        self.hub.bump();
-                        ok(json!({ "ok": true }))
-                    }
-                    Err(e) => http_error(400, &e),
-                }
+            ("POST", [action @ ("answer" | "reject" | "hangup" | "dtmf" | "mute")]) => {
+                let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                complete(self.app.control(
+                    action,
+                    v["callId"].as_str().unwrap_or_default(),
+                    v["digit"].as_str().unwrap_or_default(),
+                    v["value"].as_bool(),
+                ))
             }
-            ("POST", ["sms", "send"]) => match self.app.send_sms() {
-                Ok(()) => {
-                    self.hub.bump();
-                    ok(json!({ "ok": true }))
-                }
-                Err(e) => http_error(400, &e),
-            },
+            ("POST", ["sms", "send"]) => complete(
+                json_field(body, "number")
+                    .and_then(|n| self.app.send_sms(&n, &json_field(body, "body")?)),
+            ),
             ("POST", ["sms", "delete"]) => {
                 let id = match json_field(body, "id") {
                     Ok(v) => v,
                     Err(e) => return http_error(400, &e),
                 };
-                self.app.delete_sms(&id);
-                self.hub.bump();
-                ok(json!({ "ok": true }))
+                complete(self.app.delete_sms(&id))
             }
             ("POST", ["mock", "incoming"]) => {
                 let number = json_field(body, "number").unwrap_or_else(|_| "10086".into());
@@ -368,7 +331,7 @@ impl Api {
                 eprintln!("[ui] ready");
                 ok(json!({ "ok": true }))
             }
-            ("POST", ["ui", "dump"]) => {
+            ("POST", ["ui", "dump"]) if self.dump_tree => {
                 let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
                 if let Some(lines) = parsed.get("lines").and_then(|l| l.as_array()) {
                     for line in lines {
@@ -417,7 +380,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
     let mut parts = request_line.split_whitespace();
     let method = parts.next()?.to_string();
     let path = parts.next()?.to_string();
-    let mut content_length = 0usize;
+    let mut content_length: Option<usize> = None;
     let mut host = None;
     let mut origin = None;
     let mut auth_header = None;
@@ -426,14 +389,20 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
             match key.as_str() {
-                "content-length" => content_length = val.parse().ok()?,
-                "host" => host = Some(val.to_ascii_lowercase()),
-                "origin" => origin = Some(val.to_string()),
-                "authorization" => auth_header = Some(val.to_string()),
+                "content-length" if content_length.is_none() => {
+                    content_length = Some(val.parse().ok()?)
+                }
+                "host" if host.is_none() => host = Some(val.to_ascii_lowercase()),
+                "origin" if origin.is_none() => origin = Some(val.to_string()),
+                "authorization" if auth_header.is_none() => auth_header = Some(val.to_string()),
+                "content-length" | "host" | "origin" | "authorization" | "transfer-encoding" => {
+                    return None
+                }
                 _ => {}
             }
         }
     }
+    let content_length = content_length.unwrap_or(0);
     if content_length > MAX_BODY_BYTES {
         let (_, err) = http_error(413, "request body too large");
         write_response(stream, 413, &err.to_string());
@@ -443,7 +412,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
     while body_bytes.len() < content_length {
         let n = stream.read(&mut tmp).ok()?;
         if n == 0 {
-            break;
+            return None;
         }
         body_bytes.extend_from_slice(&tmp[..n]);
         if body_bytes.len() > MAX_BODY_BYTES {
@@ -454,7 +423,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
     Some(Request {
         method,
         path,
-        body: String::from_utf8_lossy(&body_bytes).to_string(),
+        body: String::from_utf8(body_bytes).ok()?,
         host,
         origin,
         auth_header,
@@ -473,7 +442,7 @@ fn write_response(stream: &mut TcpStream, status: u16, body: &str) {
         _ => "OK",
     };
     let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\ncache-control: no-store\r\nconnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
@@ -498,6 +467,35 @@ mod tests {
     }
 
     #[test]
+    fn local_api_requires_unambiguous_credentials_and_complete_body() {
+        let (api, _) = test_api();
+        let parse = |headers: &str, body: &str| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            write!(
+                socket,
+                "POST /unpair HTTP/1.1\r\nHost: localhost:48340\r\n{headers}\r\n\r\n{body}"
+            )
+            .unwrap();
+            socket.shutdown(std::net::Shutdown::Write).unwrap();
+            read_request(&mut listener.accept().unwrap().0)
+        };
+        let auth = format!("Authorization: Bearer {}", api.auth_token());
+        let validate = |headers| api.validate_http_request(&parse(headers, "").unwrap(), 48340);
+        assert!(validate(&auth).is_none());
+        assert_eq!(validate("Authorization: Bearer wrong").unwrap().0, 401);
+        assert_eq!(
+            validate(&format!("{auth}\r\nOrigin: https://example.invalid"))
+                .unwrap()
+                .0,
+            403
+        );
+        assert!(parse(&format!("{auth}\r\n{auth}"), "").is_none());
+        assert!(parse("Content-Length: 3", "{}").is_none());
+        assert!(parse("Content-Length: 2\r\nContent-Length: 2", "{}").is_none());
+    }
+
+    #[test]
     fn mock_dial_and_sms() {
         let (api, dir) = test_api();
         let state = call(&api, "GET", "/state", "");
@@ -508,10 +506,12 @@ mod tests {
             "/dial-number",
             &json!({ "number": "10086" }).to_string(),
         );
-        call(&api, "POST", "/dial", "{}");
+        call(&api, "POST", "/dial", r#"{"number":"10086"}"#);
         let state = call(&api, "GET", "/state", "");
         assert_eq!(state["call"]["state"], "active");
-        call(&api, "POST", "/hangup", "{}");
+        assert_eq!(api.route("POST", "/hangup", "{}").0, 400);
+        let target = json!({"callId":state["call"]["id"]}).to_string();
+        call(&api, "POST", "/hangup", &target);
         let state = call(&api, "GET", "/state", "");
         assert!(state["call"].is_null());
         call(
@@ -520,7 +520,12 @@ mod tests {
             "/compose",
             &json!({ "number": "10086", "body": "hello" }).to_string(),
         );
-        call(&api, "POST", "/sms/send", "{}");
+        call(
+            &api,
+            "POST",
+            "/sms/send",
+            r#"{"number":"10086","body":"hello"}"#,
+        );
         let state = call(&api, "GET", "/state", "");
         assert!(state["sms"]
             .as_array()

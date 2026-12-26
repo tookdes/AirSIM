@@ -26,13 +26,7 @@ Item {
         delegate: ListItem {
             height: units.gu(7)
             color: "transparent"
-            onClicked: {
-                Api.post("/dial-number", { number: modelData.number || "" }, function () {
-                    pane.appRoot.refreshState(function () {
-                        Api.post("/dial", {}, function () { pane.appRoot.refreshState() })
-                    })
-                })
-            }
+            onClicked: pane.appRoot.dial(modelData.number)
             Column {
                 anchors.verticalCenter: parent.verticalCenter
                 anchors.left: parent.left

@@ -15,6 +15,7 @@ version = "0.1.0"
 dependencies = [
  "airsim-audio",
  "airsim-protocol",
+ "libc",
  "serde",
  "serde_json",
  "uuid",

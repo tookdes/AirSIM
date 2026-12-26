@@ -9,4 +9,5 @@ airsim-protocol = { path = "../protocol" }
 airsim-audio = { path = "../audio" }
 serde.workspace = true
 serde_json.workspace = true
+libc.workspace = true
 uuid.workspace = true

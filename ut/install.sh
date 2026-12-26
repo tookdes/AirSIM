@@ -4,8 +4,9 @@
 set -eu
 
 DIST=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/dist
-CLICK=$(ls "$DIST"/com.tooktang.airsim_*.click | sort | tail -1)
-[ -n "${CLICK:-}" ] || { echo "no .click in $DIST — run ut/build.sh first" >&2; exit 1; }
+VERSION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DIST/../manifest.json")
+CLICK="$DIST/com.tooktang.airsim_${VERSION}_armhf.click"
+[ -s "$CLICK" ] || { echo "no .click in $DIST — run ut/build.sh first" >&2; exit 1; }
 
 echo "installing $CLICK"
 pkcon install-local --allow-untrusted "$CLICK"

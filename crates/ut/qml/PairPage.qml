@@ -59,14 +59,15 @@ Page {
             width: parent.width
             height: units.gu(5)
             onClicked: {
-                var port = parseInt(portField.text, 10)
+                var app = page.appRoot
+                var port = /^[0-9]+$/.test(portField.text) ? Number(portField.text) : 0
                 Api.post("/pair", {
                     host: hostField.text,
                     port: isNaN(port) ? 0 : port,
                     code: codeField.text
                 }, function (status, data) {
-                    page.appRoot.refreshState()
-                    if (status === 200) page.appRoot.showTab("dial")
+                    app.done(status, data)
+                    if (status === 200 && page && app.isCurrent(page)) app.showTab("dial")
                 })
             }
             Rectangle {

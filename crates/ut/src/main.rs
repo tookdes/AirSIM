@@ -7,8 +7,8 @@
 
 mod api;
 
-use api::Api;
 use airsim_client::App;
+use api::Api;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -101,28 +101,11 @@ fn main() {
     let args = parse_args();
 
     if !args.no_ui && args.smoke_test.is_none() {
-        let token = api_token();
-        let port = match args.port.or_else(|| {
-            std::env::var(DEFAULT_PORT_ENV)
-                .ok()
-                .and_then(|v| v.parse().ok())
-        }) {
-            Some(port) => port,
-            None => find_available_api_port().unwrap_or(0),
-        };
-        if port == 0 {
-            eprintln!("[airsim] no local API port available");
-            std::process::exit(1);
-        }
-        if let Err(e) = spawn_backend_child(&args, port, &token) {
+        let session = spawn_backend_child(&args).unwrap_or_else(|e| {
             eprintln!("[airsim] failed to start backend: {e}");
             std::process::exit(1);
-        }
-        if !wait_for_port(port, Duration::from_secs(12)) {
-            eprintln!("[airsim] backend did not bind 127.0.0.1:{port}");
-            std::process::exit(1);
-        }
-        exec_qmlscene(port, &token);
+        });
+        exec_qmlscene(&session);
     }
 
     if matches!(
@@ -135,7 +118,12 @@ fn main() {
 
     let data_dir = resolve_data_dir(args.data_dir.clone());
     std::fs::create_dir_all(&data_dir).expect("create data dir");
-    let app = Arc::new(App::open(data_dir, args.mock_server));
+    let handoff = !args.no_ui || std::env::var_os("AIRSIM_REPORT_SESSION").is_some();
+    if handoff {
+        // Never persist a caller-supplied API credential in a UI handoff.
+        std::env::remove_var("AIRSIM_API_TOKEN");
+    }
+    let app = Arc::new(App::open(data_dir.clone(), args.mock_server));
     let dump_tree = std::env::var("AIRSIM_DUMP_TREE")
         .map(|v| !v.is_empty() && v != "0")
         .unwrap_or(false);
@@ -147,12 +135,36 @@ fn main() {
     });
     let port = api.serve(requested).expect("bind api port");
     eprintln!("[backend] listening on http://127.0.0.1:{port}");
+    let session = if handoff {
+        let path =
+            write_session(&data_dir, port, api.auth_token()).expect("create private UI session");
+        let cleanup = path.clone();
+        let backend = Arc::clone(&api);
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(45);
+            while !backend.ui_ready() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let _ = std::fs::remove_file(cleanup);
+        });
+        Some(path)
+    } else {
+        None
+    };
+    if std::env::var_os("AIRSIM_REPORT_SESSION").is_some() {
+        println!("{}", serde_json::to_string(&session).unwrap());
+    } else if std::env::var_os("AIRSIM_REPORT_PORT").is_some() {
+        println!("{port}");
+    }
 
     let mut child: Option<Child> = None;
     if !args.no_ui {
-        match launch_ui(port, api.auth_token()) {
+        match launch_ui(session.as_ref().unwrap()) {
             Ok(c) => child = Some(c),
             Err(e) => {
+                if let Some(path) = session {
+                    let _ = std::fs::remove_file(path);
+                }
                 eprintln!("[airsim] failed to launch qmlscene: {e}");
                 std::process::exit(1);
             }
@@ -164,20 +176,31 @@ fn main() {
         let _ = c.kill();
         let _ = c.wait();
     }
+    if let Some(path) = session {
+        let _ = std::fs::remove_file(path);
+    }
     std::process::exit(exit_code);
 }
 
-fn api_token() -> String {
-    std::env::var("AIRSIM_API_TOKEN")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| {
-            format!(
-                "{}{}",
-                uuid::Uuid::new_v4().simple(),
-                uuid::Uuid::new_v4().simple()
-            )
-        })
+// Qt 5 on Ubuntu Touch reads this short-lived file from the app's own data
+// directory. Neither the bearer nor the port is taken from a process listing.
+fn write_session(dir: &Path, port: u16, token: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir
+        .canonicalize()?
+        .join(format!(".airsim-ui-{}.json", uuid::Uuid::new_v4()));
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)?;
+    let body = serde_json::json!({"port":port, "token":token}).to_string();
+    if let Err(error) = file.write_all(body.as_bytes()) {
+        let _ = std::fs::remove_file(&path);
+        return Err(error);
+    }
+    Ok(path)
 }
 
 fn set_parent_death_signal() {
@@ -187,33 +210,16 @@ fn set_parent_death_signal() {
     }
 }
 
-fn find_available_api_port() -> Option<u16> {
-    for port in 48340..=48355 {
-        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
-            drop(listener);
-            return Some(port);
-        }
-    }
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .ok()
-        .and_then(|listener| listener.local_addr().ok().map(|addr| addr.port()))
-}
-
-fn wait_for_port(port: u16, timeout: Duration) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    false
-}
-
-fn spawn_backend_child(args: &Args, port: u16, token: &str) -> std::io::Result<Child> {
+// A successful TCP connect is not proof that *our* child bound the port.
+// Obtain the private session path from our child before launching QML.
+fn spawn_backend_child(args: &Args) -> std::io::Result<PathBuf> {
+    use std::io::{BufRead, BufReader, Error, ErrorKind};
     let exe = std::env::current_exe()?;
     let mut command = Command::new(exe);
-    command.arg("--no-ui").arg("--port").arg(port.to_string());
+    command.arg("--no-ui");
+    if let Some(port) = args.port {
+        command.arg("--port").arg(port.to_string());
+    }
     if let Some(dir) = &args.data_dir {
         command.arg("--data-dir").arg(dir);
     }
@@ -221,7 +227,9 @@ fn spawn_backend_child(args: &Args, port: u16, token: &str) -> std::io::Result<C
         command.arg("--mock-server");
     }
     command
-        .env("AIRSIM_API_TOKEN", token)
+        .env_remove("AIRSIM_API_TOKEN")
+        .env("AIRSIM_REPORT_SESSION", "1")
+        .stdout(Stdio::piped())
         .stdin(Stdio::null());
     #[cfg(target_os = "linux")]
     unsafe {
@@ -233,7 +241,25 @@ fn spawn_backend_child(args: &Args, port: u16, token: &str) -> std::io::Result<C
             Ok(())
         });
     }
-    command.spawn()
+    let mut child = command.spawn()?;
+    let pipe = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        if BufReader::new(pipe).read_line(&mut line).is_ok() {
+            if let Ok(path) = serde_json::from_str::<PathBuf>(&line) {
+                let _ = tx.send(path);
+            }
+        }
+    });
+    match rx.recv_timeout(Duration::from_secs(12)) {
+        Ok(path) if path.is_absolute() && path.is_file() && child.try_wait()?.is_none() => Ok(path),
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(Error::new(ErrorKind::NotConnected, "backend did not bind"))
+        }
+    }
 }
 
 fn wait_loop(api: &Arc<Api>, child: Option<&mut Child>, smoke: Option<Option<u64>>) -> i32 {
@@ -282,7 +308,7 @@ fn wait_loop(api: &Arc<Api>, child: Option<&mut Child>, smoke: Option<Option<u64
     }
 }
 
-fn launch_ui(port: u16, auth_token: &str) -> std::io::Result<Child> {
+fn launch_ui(session: &Path) -> std::io::Result<Child> {
     let qml = resolve_qml_entry()?;
     eprintln!(
         "[ui] launching qmlscene {} (QPA={:?} BACKEND={:?})",
@@ -290,13 +316,14 @@ fn launch_ui(port: u16, auth_token: &str) -> std::io::Result<Child> {
         std::env::var("QT_QPA_PLATFORM"),
         std::env::var("QT_QUICK_BACKEND")
     );
-    qml_command(&qml, port, auth_token).spawn()
+    qml_command(&qml, session).spawn()
 }
 
-fn exec_qmlscene(port: u16, auth_token: &str) -> ! {
+fn exec_qmlscene(session: &Path) -> ! {
     let qml = match resolve_qml_entry() {
         Ok(qml) => qml,
         Err(e) => {
+            let _ = std::fs::remove_file(session);
             eprintln!("[airsim] {e}");
             std::process::exit(1);
         }
@@ -307,20 +334,21 @@ fn exec_qmlscene(port: u16, auth_token: &str) -> ! {
         std::env::var("QT_QPA_PLATFORM"),
         std::env::var("QT_QUICK_BACKEND")
     );
-    let mut command = qml_command(&qml, port, auth_token);
+    let mut command = qml_command(&qml, session);
     let error = command.exec();
+    let _ = std::fs::remove_file(session);
     eprintln!("[airsim] failed to exec qmlscene: {error}");
     std::process::exit(1);
 }
 
-fn qml_command(qml: &Path, port: u16, auth_token: &str) -> Command {
+fn qml_command(qml: &Path, session: &Path) -> Command {
     let mut command = Command::new("qmlscene");
     command
         .arg("-qt5")
         .arg(qml)
         .arg("--")
-        .arg(format!("--airsim-api-port={port}"))
-        .arg(format!("--airsim-api-token={auth_token}"))
+        .arg(format!("--airsim-session={}", session.display()))
+        .env_remove("AIRSIM_REPORT_SESSION")
         .env_remove("AIRSIM_API_TOKEN")
         .env_remove("QML_XHR_DUMP")
         .env(
@@ -364,21 +392,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn qml_command_transports_port_and_token_on_argv() {
-        let command = qml_command(Path::new("Main.qml"), 48340, "secret-token");
-        let args: Vec<_> = command
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
+    fn qml_command_hides_bearer_and_uses_a_private_session() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = write_session(&std::env::temp_dir(), 48340, "test-bearer").unwrap();
         assert_eq!(
-            args,
-            vec![
-                "-qt5",
-                "Main.qml",
-                "--",
-                "--airsim-api-port=48340",
-                "--airsim-api-token=secret-token"
-            ]
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
         );
+        let body: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(body["port"], 48340);
+        assert_eq!(body["token"], "test-bearer");
+        let command = qml_command(Path::new("Main.qml"), &path);
+        assert!(command
+            .get_args()
+            .all(|arg| !arg.to_string_lossy().contains("test-bearer")));
+        assert_eq!(
+            command.get_args().last().unwrap().to_string_lossy(),
+            format!("--airsim-session={}", path.display())
+        );
+        std::fs::remove_file(path).unwrap();
     }
 }

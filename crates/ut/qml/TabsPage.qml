@@ -153,7 +153,7 @@ Page {
                     objectName: "answerButton"
                     width: units.gu(12)
                     height: units.gu(6)
-                    onClicked: Api.post("/answer", {}, function () { page.appRoot.refreshState() })
+                    onClicked: page.appRoot.control("/answer")
                     Rectangle {
                         anchors.fill: parent
                         radius: height / 2
@@ -169,7 +169,7 @@ Page {
                     objectName: "rejectButton"
                     width: units.gu(12)
                     height: units.gu(6)
-                    onClicked: Api.post("/reject", {}, function () { page.appRoot.refreshState() })
+                    onClicked: page.appRoot.control("/reject")
                     Rectangle {
                         anchors.fill: parent
                         radius: height / 2
@@ -190,9 +190,7 @@ Page {
                     objectName: "muteButton"
                     width: units.gu(12)
                     height: units.gu(6)
-                    onClicked: Api.post("/mute", { value: !(page.appRoot && page.appRoot.callMuted) }, function () {
-                        page.appRoot.refreshState()
-                    })
+                    onClicked: page.appRoot.control("/mute", !page.appRoot.callMuted)
                     Rectangle {
                         anchors.fill: parent
                         radius: height / 2
@@ -210,7 +208,7 @@ Page {
                     objectName: "hangupButton"
                     width: units.gu(12)
                     height: units.gu(6)
-                    onClicked: Api.post("/hangup", {}, function () { page.appRoot.refreshState() })
+                    onClicked: page.appRoot.control("/hangup")
                     Rectangle {
                         anchors.fill: parent
                         radius: height / 2

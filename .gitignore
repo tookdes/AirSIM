@@ -33,6 +33,9 @@ module/module-agent/*.tar.gz
 # Local distribution output; upload selected artifacts to Releases, never Git.
 /release-assets/
 
+# Local packages left by the independent iOS 6 branch
+/iOS6/packages/*.deb
+
 # Ubuntu Touch local client
 /ut/pkgroot/
 /ut/dist/

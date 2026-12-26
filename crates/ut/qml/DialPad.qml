@@ -39,9 +39,9 @@ Item {
                     height: units.gu(7)
                     onClicked: {
                         var next = (pad.appRoot.dialNumber || "") + modelData
-                        Api.post("/dial-number", { number: next }, function () {
-                            pad.appRoot.refreshState()
-                        })
+                        pad.appRoot.dialEdited = true
+                        pad.appRoot.dialNumber = next
+                        Api.post("/dial-number", { number: next }, function () {})
                     }
                     Rectangle {
                         anchors.fill: parent
@@ -65,11 +65,7 @@ Item {
                 objectName: "dialButton"
                 width: units.gu(16)
                 height: units.gu(6)
-                onClicked: Api.post("/dial", {}, function (status, data) {
-                    if (status !== 200 && data && data.error)
-                        pad.appRoot.errorMessage = data.error.message || ""
-                    pad.appRoot.refreshState()
-                })
+                onClicked: pad.appRoot.dial(pad.appRoot.dialNumber)
                 Rectangle {
                     anchors.fill: parent
                     radius: height / 2
@@ -88,9 +84,9 @@ Item {
                 height: units.gu(6)
                 onClicked: {
                     var cur = pad.appRoot.dialNumber || ""
-                    Api.post("/dial-number", { number: cur.substring(0, Math.max(0, cur.length - 1)) }, function () {
-                        pad.appRoot.refreshState()
-                    })
+                    pad.appRoot.dialEdited = true
+                    pad.appRoot.dialNumber = cur.substring(0, Math.max(0, cur.length - 1))
+                    Api.post("/dial-number", { number: pad.appRoot.dialNumber }, function () {})
                 }
                 Rectangle {
                     anchors.fill: parent

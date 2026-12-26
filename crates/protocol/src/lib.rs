@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
@@ -55,6 +55,9 @@ impl Endpoint {
 
 pub fn permits_direct_ipv4(host: &str) -> bool {
     let host = host.trim();
+    if host.parse::<std::net::Ipv4Addr>().is_err() {
+        return false;
+    }
     let parts: Vec<&str> = host.split('.').collect();
     if parts.len() != 4 {
         return false;
@@ -122,6 +125,8 @@ impl Credential {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CallRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_agent_id: Option<String>,
     pub id: String,
     #[serde(default)]
     pub index: i64,
@@ -162,8 +167,22 @@ impl CallRecord {
     }
 }
 
+// Both Standalone and AVF emit explicit null for idle. A missing snapshot
+// field is a malformed response, not an instruction to end the current call.
+fn required_active<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<CallRecord>, D::Error> {
+    let active = Option::<CallRecord>::deserialize(d)?;
+    if active
+        .as_ref()
+        .is_some_and(|c| c.id.trim().is_empty() || c.state.trim().is_empty())
+    {
+        return Err(serde::de::Error::custom("invalid active call"));
+    }
+    Ok(active)
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CallStatus {
+    #[serde(deserialize_with = "required_active")]
     pub active: Option<CallRecord>,
     pub history: Option<Vec<CallRecord>>,
     #[serde(default)]
@@ -185,30 +204,82 @@ pub struct AgentEventStatus {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SmsMessage {
-    #[serde(alias = "sms_address")]
+    #[serde(default)]
     pub sender: String,
-    #[serde(alias = "message")]
+    #[serde(default)]
     pub content: String,
+    #[serde(default)]
     pub timestamp: String,
     #[serde(default)]
     pub delivery_id: Option<String>,
     #[serde(default)]
     pub direction: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_slot")]
     pub sim_slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_agent_id: Option<String>,
+}
+
+fn optional_slot<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::String(s) => Some(s),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    })
 }
 
 impl SmsMessage {
+    fn from_wire(mut item: Value) -> Option<Self> {
+        let fields = item.as_object_mut()?;
+        for (key, alias) in [("sender", "sms_address"), ("content", "message")] {
+            if fields
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+            {
+                let fallback = fields
+                    .get(alias)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                fields.insert(key.to_owned(), json!(fallback));
+            }
+        }
+        if fields
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .is_empty()
+        {
+            let ms = fields
+                .get("received_at_ms")
+                .and_then(Value::as_i64)
+                .filter(|v| *v > 0)?;
+            fields.insert(
+                "timestamp".into(),
+                json!(format!("{}.{:03}", ms / 1000, ms % 1000)),
+            );
+        }
+        let mut message: Self = serde_json::from_value(item).ok()?;
+        message.source_agent_id = None;
+        message.direction = Some("incoming".into());
+        (!message.content.is_empty()).then_some(message)
+    }
     pub fn is_outgoing(&self) -> bool {
         self.direction.as_deref() == Some("outgoing")
     }
 
     pub fn identity(&self) -> String {
         if let Some(id) = self.delivery_id.as_deref().filter(|v| !v.is_empty()) {
-            format!("delivery:{id}")
+            match &self.source_agent_id {
+                Some(agent) => format!("delivery:{}:{agent}:{id}", agent.len()),
+                None => format!("delivery:{id}"),
+            }
         } else {
             format!(
-                "{}\0{}\0{}\0{}",
+                "{}\0{}\0{}\0{}\0{}",
+                self.source_agent_id.as_deref().unwrap_or_default(),
                 self.sender,
                 self.timestamp,
                 self.content,
@@ -295,9 +366,15 @@ impl SignedClient {
             &nonce,
         );
         let mut headers = vec![
-            ("Host".to_string(), format!("{}:{}", self.endpoint.host, self.endpoint.control_port)),
+            (
+                "Host".to_string(),
+                format!("{}:{}", self.endpoint.host, self.endpoint.control_port),
+            ),
             ("X-AirSIM-VoWLAN-Version".to_string(), "1".to_string()),
-            ("X-AirSIM-VoWLAN-Timestamp".to_string(), timestamp.to_string()),
+            (
+                "X-AirSIM-VoWLAN-Timestamp".to_string(),
+                timestamp.to_string(),
+            ),
             ("X-AirSIM-VoWLAN-Nonce".to_string(), nonce.clone()),
             ("X-AirSIM-VoWLAN-Signature".to_string(), signature),
             ("Connection".to_string(), "close".to_string()),
@@ -327,16 +404,12 @@ impl SignedClient {
         }
         let message = serde_json::from_slice::<Value>(&response.body)
             .ok()
-            .and_then(|v| {
-                v.get("error")
-                    .and_then(|e| e.as_str())
-                    .map(str::to_string)
-            })
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
             .unwrap_or_else(|| format!("HTTP {}", response.status));
         Err(ProtocolError::Http(response.status, message))
     }
 
-    pub fn health(&self) -> Result<HealthIdentity, ProtocolError> {
+    pub fn health(&self, expected_agent: &str) -> Result<HealthIdentity, ProtocolError> {
         let mut response = self.request("GET", "/v1/health", &[], Duration::from_secs(6), None)?;
         if response.status == 401 {
             response = self.request("GET", "/v1/health", &[], Duration::from_secs(6), None)?;
@@ -346,18 +419,21 @@ impl SignedClient {
         if !identity.ok {
             return Err(ProtocolError::msg("健康检查失败"));
         }
-        let modern = identity.scoped_pcm() || identity.owned_dial();
-        let agent_id = identity.agent_id.as_deref().filter(|v| !v.is_empty());
-        if let Some(proof) = identity.identity_proof.as_deref().filter(|v| !v.is_empty()) {
-            let agent_id = agent_id.ok_or_else(|| ProtocolError::msg("健康检查缺少 agent_id"))?;
-            if !verify_health(&self.credential.secret, proof, &response.nonce, agent_id) {
-                return Err(ProtocolError::msg("健康检查身份签名无效"));
-            }
-        } else if modern {
-            return Err(ProtocolError::msg("健康检查缺少身份签名"));
+        self.validate_health(identity, &response.nonce, expected_agent)
+    }
+
+    fn validate_health(
+        &self,
+        identity: HealthIdentity,
+        nonce: &str,
+        expected_agent: &str,
+    ) -> Result<HealthIdentity, ProtocolError> {
+        if expected_agent.is_empty() || identity.agent_id.as_deref() != Some(expected_agent) {
+            return Err(ProtocolError::msg("网关与已配对安卓身份不匹配"));
         }
-        if modern && agent_id.is_none() {
-            return Err(ProtocolError::msg("健康检查缺少 agent_id"));
+        let proof = identity.identity_proof.as_deref().unwrap_or("");
+        if !verify_health(&self.credential.secret, proof, nonce, expected_agent) {
+            return Err(ProtocolError::msg("健康检查身份签名无效"));
         }
         Ok(identity)
     }
@@ -375,59 +451,88 @@ impl SignedClient {
         Ok(serde_json::from_slice(&response.body)?)
     }
 
-    pub fn post_json(&self, path: &str, body: &Value, timeout: Duration) -> Result<Value, ProtocolError> {
+    pub fn post_json(
+        &self,
+        path: &str,
+        body: &Value,
+        timeout: Duration,
+    ) -> Result<Value, ProtocolError> {
         let bytes = serde_json::to_vec(body)?;
         let response = self.request("POST", path, &bytes, timeout, None)?;
         self.require_ok(&response)?;
-        if response.body.is_empty() {
-            return Ok(json!({}));
+        Self::post_receipt(path, &response.body)
+    }
+
+    fn post_receipt(path: &str, body: &[u8]) -> Result<Value, ProtocolError> {
+        let value: Value = serde_json::from_slice(body)?;
+        if !value.is_object()
+            || value.get("error").is_some()
+            || value.get("success").is_some_and(|v| v != true)
+        {
+            return Err(ProtocolError::msg("安卓未确认操作"));
         }
-        Ok(serde_json::from_slice(&response.body).unwrap_or_else(|_| json!({})))
+        let field = match path {
+            "/api/calls/dial" => {
+                // AVF can deduplicate a dial against an existing same-number call.
+                // It did not create a call for us, so we must not claim its media.
+                if value.get("deduplicated").is_some_and(|v| v != false) {
+                    return Err(ProtocolError::msg("安卓已有同号码通话，未接管该通话"));
+                }
+                "dialing"
+            }
+            "/api/calls/answer" => "answered",
+            "/api/calls/reject" => "rejected",
+            "/api/calls/hangup" => "hung_up",
+            "/api/calls/dtmf" | "/api/sms/send" => "sent",
+            "/api/sms/ack" => {
+                if value["accepted"] == true || value["acknowledged"].as_u64().is_some() {
+                    return Ok(value);
+                }
+                return Err(ProtocolError::msg("安卓未确认短信收件"));
+            }
+            _ => return Ok(value),
+        };
+        if value[field] != true {
+            return Err(ProtocolError::msg("安卓未确认通话操作"));
+        }
+        Ok(value)
     }
 
     pub fn call_status(&self) -> Result<CallStatus, ProtocolError> {
         self.get_json("/api/calls/status", Duration::from_secs(8))
     }
 
-    pub fn wait_events(&self, after: u64, timeout_ms: u64) -> Result<AgentEventStatus, ProtocolError> {
+    pub fn wait_events(
+        &self,
+        after: u64,
+        timeout_ms: u64,
+    ) -> Result<AgentEventStatus, ProtocolError> {
         let path = format!("/api/events?after={after}&timeout_ms={timeout_ms}");
         let bounded = Duration::from_millis(timeout_ms.saturating_add(5_000).min(35_000));
         self.get_json(&path, bounded)
     }
 
     pub fn messages(&self) -> Result<Vec<SmsMessage>, ProtocolError> {
-        match self.get_json::<Vec<SmsMessage>>("/api/sms", Duration::from_secs(8)) {
-            Ok(v) => Ok(v),
-            Err(_) => {
-                let value: Value = self.get_json("/api/sms", Duration::from_secs(8))?;
-                if let Some(arr) = value.as_array() {
-                    Ok(arr
-                        .iter()
-                        .filter_map(|item| serde_json::from_value(item.clone()).ok())
-                        .collect())
-                } else if let Some(arr) = value.get("messages").and_then(|v| v.as_array()) {
-                    Ok(arr
-                        .iter()
-                        .filter_map(|item| serde_json::from_value(item.clone()).ok())
-                        .collect())
-                } else {
-                    Ok(Vec::new())
-                }
-            }
-        }
+        let value: Value = self.get_json("/api/sms", Duration::from_secs(8))?;
+        let items = value
+            .as_array()
+            .or_else(|| value.get("messages")?.as_array())
+            .ok_or_else(|| ProtocolError::msg("短信响应无效"))?;
+        Ok(items
+            .iter()
+            .cloned()
+            .filter_map(SmsMessage::from_wire)
+            .collect())
     }
 
     pub fn dial(
         &self,
         number: &str,
         owned: bool,
-        expected_agent: &str,
     ) -> Result<Option<(String, String)>, ProtocolError> {
         if owned {
             let operation_id = uuid::Uuid::new_v4().to_string().to_lowercase();
-            return self
-                .dial_owned(number, &operation_id, expected_agent)
-                .map(Some);
+            return self.dial_owned(number, &operation_id).map(Some);
         }
         self.post_json(
             "/api/calls/dial",
@@ -441,7 +546,6 @@ impl SignedClient {
         &self,
         number: &str,
         operation_id: &str,
-        expected_agent: &str,
     ) -> Result<(String, String), ProtocolError> {
         let nonce = make_nonce()?;
         let body = json!({
@@ -464,7 +568,8 @@ impl SignedClient {
             backend_id: Option<String>,
             operation_proof: Option<String>,
         }
-        let receipt: Receipt = serde_json::from_slice(&response.body)?;
+        let receipt: Receipt =
+            serde_json::from_value(Self::post_receipt("/api/calls/dial", &response.body)?)?;
         let android_id = receipt
             .android_id
             .filter(|v| !v.is_empty())
@@ -490,49 +595,48 @@ impl SignedClient {
         ) {
             return Err(ProtocolError::msg("拨号回执签名无效"));
         }
-        let _ = expected_agent;
+        if [&android_id, &backend_id]
+            .iter()
+            .any(|id| id.len() > 128 || id.trim().is_empty() || id.chars().any(char::is_control))
+        {
+            return Err(ProtocolError::msg("拨号回执身份无效"));
+        }
         Ok((android_id, backend_id))
     }
 
-    pub fn answer(&self, call_id: Option<&str>) -> Result<(), ProtocolError> {
+    pub fn answer(&self, call_id: &str) -> Result<(), ProtocolError> {
         let body = json!({ "call_id": call_id });
         self.post_json("/api/calls/answer", &body, Duration::from_secs(8))?;
         Ok(())
     }
 
-    pub fn reject(&self, call_id: Option<&str>) -> Result<(), ProtocolError> {
+    pub fn reject(&self, call_id: &str) -> Result<(), ProtocolError> {
         let body = json!({ "call_id": call_id });
         self.post_json("/api/calls/reject", &body, Duration::from_secs(8))?;
         Ok(())
     }
 
-    pub fn hangup(&self, call_id: Option<&str>) -> Result<(), ProtocolError> {
-        let target = match call_id {
-            Some(id) if !id.is_empty() => id.to_string(),
-            _ => {
-                let status = self.call_status()?;
-                match status.active {
-                    Some(active) if !active.is_terminal() => active.id,
-                    _ => return Ok(()),
-                }
-            }
-        };
+    pub fn hangup(&self, target: &str) -> Result<(), ProtocolError> {
+        if target.is_empty() {
+            return Err(ProtocolError::msg("通话身份无效"));
+        }
         let body = json!({ "call_id": target });
         self.post_json("/api/calls/hangup", &body, Duration::from_secs(8))?;
         Ok(())
     }
 
-    pub fn dtmf(&self, digit: &str, call_id: Option<&str>) -> Result<(), ProtocolError> {
-        let mut body = json!({ "digit": digit });
-        if let Some(id) = call_id {
-            body["call_id"] = json!(id);
-        }
+    pub fn dtmf(&self, digit: &str, call_id: &str) -> Result<(), ProtocolError> {
+        let body = json!({ "digit": digit, "call_id": call_id });
         self.post_json("/api/calls/dtmf", &body, Duration::from_secs(8))?;
         Ok(())
     }
 
     pub fn set_muted(&self, muted: bool) -> Result<(), ProtocolError> {
-        self.post_json("/api/calls/audio/mute", &json!({ "muted": muted }), Duration::from_secs(8))?;
+        self.post_json(
+            "/api/calls/audio/mute",
+            &json!({ "muted": muted }),
+            Duration::from_secs(8),
+        )?;
         Ok(())
     }
 
@@ -542,7 +646,7 @@ impl SignedClient {
             &json!({ "phone": phone, "message": message }),
             Duration::from_secs(80),
         )?;
-        Ok(value.get("sent").and_then(|v| v.as_bool()).unwrap_or(true))
+        Ok(value.get("sent").and_then(|v| v.as_bool()) == Some(true))
     }
 
     pub fn ack_sms(&self, ids: &[String]) -> Result<(), ProtocolError> {
@@ -557,7 +661,11 @@ impl SignedClient {
         Ok(())
     }
 
-    pub fn confirm_active(&self, backend_id: &str, android_id: &str) -> Result<bool, ProtocolError> {
+    pub fn confirm_active(
+        &self,
+        backend_id: &str,
+        android_id: &str,
+    ) -> Result<bool, ProtocolError> {
         let status = self.call_status()?;
         Ok(match status.active {
             Some(call) => {
@@ -572,7 +680,11 @@ impl SignedClient {
 
     pub fn pcm_handshake_line(&self) -> Result<String, ProtocolError> {
         let nonce = make_nonce()?;
-        Ok(pcm_preface(&self.credential.secret, self.credential.now(), &nonce))
+        Ok(pcm_preface(
+            &self.credential.secret,
+            self.credential.now(),
+            &nonce,
+        ))
     }
 
     pub fn pcm_call_handshake_line(
@@ -637,6 +749,7 @@ pub fn pair_manually(
     if !permits_direct_ipv4(host) {
         return Err(ProtocolError::msg("请填写私网 IPv4 或 Tailscale 地址"));
     }
+    let host = host.trim();
     if pairing_port == 0 {
         return Err(ProtocolError::msg("配对端口无效"));
     }
@@ -673,19 +786,17 @@ pub fn pair_manually(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64();
-    if expires_secs <= now {
+    if expires_secs <= info.server_time.map(|ms| ms / 1000.0).unwrap_or(now) {
         return Err(ProtocolError::msg("配对窗口已过期"));
     }
     let secret = random_secret()?;
-    let send_client_id = pairing_client_id
-        .filter(|id| id.len() == 36)
-        .filter(|_| {
-            info.capabilities
-                .as_ref()
-                .and_then(|v| v.get("pairing_client_id"))
-                .and_then(|v| v.as_i64())
-                == Some(1)
-        });
+    let send_client_id = pairing_client_id.filter(|id| id.len() == 36).filter(|_| {
+        info.capabilities
+            .as_ref()
+            .and_then(|v| v.get("pairing_client_id"))
+            .and_then(|v| v.as_i64())
+            == Some(1)
+    });
     let encoded_secret = base64url_encode(&secret);
     let mut registration = json!({
         "cloud_enabled": false,
@@ -735,7 +846,7 @@ pub fn pair_manually(
         .agent_id
         .filter(|v| !v.is_empty())
         .ok_or_else(|| ProtocolError::msg("配对成功但未返回设备身份"))?;
-    if let Some(ack) = response.registration_proof.as_deref().filter(|v| !v.is_empty()) {
+    let ack_verified = if let Some(ack) = response.registration_proof.as_deref() {
         if !verify_pairing_ack(
             &secret,
             ack,
@@ -746,8 +857,15 @@ pub fn pair_manually(
         ) {
             return Err(ProtocolError::msg("配对回执签名无效"));
         }
-    }
-    let route_ok = match (response.control_port, response.pcm_port, response.route_proof.as_deref()) {
+        true
+    } else {
+        false
+    };
+    let route_ok = match (
+        response.control_port,
+        response.pcm_port,
+        response.route_proof.as_deref(),
+    ) {
         (Some(control_port), Some(pcm_port), Some(proof))
             if control_port >= 1024 && pcm_port >= 1024 =>
         {
@@ -764,7 +882,7 @@ pub fn pair_manually(
         }
         _ => None,
     };
-    if route_ok.is_none() && !(send_client_id.is_some() && response.registration_proof.is_some()) {
+    if route_ok.is_none() && !(send_client_id.is_some() && ack_verified) {
         return Err(ProtocolError::msg("直连网关签名无效"));
     }
     let clock_offset = info.server_time.map(|ms| ms / 1000.0 - now).unwrap_or(0.0);
@@ -816,20 +934,19 @@ fn http_exchange(
     stream.flush()?;
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
+    let deadline = Instant::now() + timeout;
     loop {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| ProtocolError::msg("安卓响应超时"))?;
+        stream.set_read_timeout(Some(left))?;
         match stream.read(&mut tmp) {
             Ok(0) => break,
             Ok(n) => {
                 buf.extend_from_slice(&tmp[..n]);
                 if buf.len() > 512 * 1024 {
-                    break;
+                    return Err(ProtocolError::msg("安卓响应过大"));
                 }
-            }
-            Err(error)
-                if error.kind() == std::io::ErrorKind::WouldBlock
-                    || error.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                break;
             }
             Err(error) => return Err(error.into()),
         }
@@ -845,23 +962,40 @@ fn parse_http(buf: &[u8]) -> Result<RawHttp, ProtocolError> {
         .ok_or_else(|| ProtocolError::msg("安卓响应不完整"))?;
     let head = String::from_utf8_lossy(&buf[..header_end]);
     let mut lines = head.split("\r\n");
-    let status_line = lines.next().unwrap_or("");
+    let mut status_line = lines.next().unwrap_or("").split_ascii_whitespace();
+    if !matches!(status_line.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
+        return Err(ProtocolError::msg("响应协议无效"));
+    }
     let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+        .next()
+        .filter(|v| v.len() == 3 && v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse().ok())
+        .filter(|n| (100..=599).contains(n))
+        .ok_or_else(|| ProtocolError::msg("响应状态无效"))?;
     let mut content_length = None;
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().ok();
+        let (k, v) = line
+            .split_once(':')
+            .ok_or_else(|| ProtocolError::msg("响应头无效"))?;
+        if k.trim().eq_ignore_ascii_case("transfer-encoding") {
+            return Err(ProtocolError::msg("不支持的响应传输编码"));
+        }
+        if k.trim().eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() || !v.trim().bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ProtocolError::msg("响应长度无效"));
             }
+            content_length = Some(
+                v.trim()
+                    .parse::<usize>()
+                    .map_err(|_| ProtocolError::msg("响应长度无效"))?,
+            );
         }
     }
-    let mut body = buf[header_end + 4..].to_vec();
+    let body = buf[header_end + 4..].to_vec();
     if let Some(len) = content_length {
-        body.truncate(len);
+        if body.len() != len {
+            return Err(ProtocolError::msg("安卓响应不完整"));
+        }
     }
     Ok(RawHttp { status, body })
 }
@@ -878,6 +1012,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn telecom_requires_action_specific_positive_receipts() {
+        for (action, field) in [
+            ("dial", "dialing"),
+            ("answer", "answered"),
+            ("reject", "rejected"),
+            ("hangup", "hung_up"),
+            ("dtmf", "sent"),
+        ] {
+            let path = format!("/api/calls/{action}");
+            let accepts = |body: &str| SignedClient::post_receipt(&path, body.as_bytes()).is_ok();
+            assert!(accepts(&json!({(field): true}).to_string()));
+            for invalid in ["", "{}", r#"{"success":true}"#] {
+                assert!(!accepts(invalid));
+            }
+            for invalid in [json!(false), json!("true"), json!(1), Value::Null] {
+                assert!(!accepts(&json!({(field): invalid}).to_string()));
+            }
+            assert!(!accepts(
+                &json!({(field): true, "success":false}).to_string()
+            ));
+        }
+        assert!(SignedClient::post_receipt(
+            "/api/calls/dial",
+            br#"{"dialing":true,"deduplicated":true,"android_id":"old","backend_id":"old"}"#
+        )
+        .is_err());
+        assert!(SignedClient::post_receipt(
+            "/api/calls/dial",
+            br#"{"dialing":true,"deduplicated":false}"#
+        )
+        .is_ok());
+    }
+
+    #[test]
     fn private_hosts_accepted() {
         assert!(permits_direct_ipv4("192.168.1.29"));
         assert!(permits_direct_ipv4("10.0.0.2"));
@@ -890,6 +1058,7 @@ mod tests {
     #[test]
     fn incoming_wire_state_is_ringing() {
         let call = CallRecord {
+            source_agent_id: None,
             id: "c1".into(),
             index: 1,
             direction: "incoming".into(),
@@ -906,12 +1075,88 @@ mod tests {
     }
 
     #[test]
+    fn health_must_prove_the_paired_identity_even_for_v1() {
+        let secret = [9u8; 32];
+        let client = SignedClient::new(
+            Endpoint::parse("10.0.0.1", 18080, 18081).unwrap(),
+            Credential::new(secret, 0.0),
+        );
+        let mut value: HealthIdentity =
+            serde_json::from_value(json!({"ok":true,"agent_id":"paired"})).unwrap();
+        assert!(client
+            .validate_health(value.clone(), "nonce", "paired")
+            .is_err());
+        value.identity_proof = Some(airsim_crypto::health_proof(&secret, "nonce", "paired"));
+        assert!(client
+            .validate_health(value.clone(), "nonce", "different")
+            .is_err());
+        assert!(client
+            .validate_health(value.clone(), "new", "paired")
+            .is_err());
+        assert!(!client
+            .validate_health(value, "nonce", "paired")
+            .unwrap()
+            .scoped_pcm());
+    }
+
+    #[test]
+    fn sms_aliases_and_missing_content() {
+        let msg = SmsMessage::from_wire(json!({"sms_address":"test","sender":"", "message":"demo", "received_at_ms":1700000000000i64,"sim_slot":1})).unwrap();
+        assert_eq!(msg.sim_slot.as_deref(), Some("1"));
+        assert_eq!(msg.sender, "test");
+        assert!(SmsMessage::from_wire(json!({"delivery_id":"skip","timestamp":"x"})).is_none());
+    }
+
+    #[test]
+    fn truncated_response_is_not_success() {
+        assert!(parse_http(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{}").is_err());
+        assert!(
+            parse_http(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 2\r\n\r\n{}")
+                .is_err()
+        );
+        assert!(parse_http(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{}").is_err());
+        assert!(parse_http(b"INVALID 200 OK\r\n\r\n{}").is_err());
+        assert_eq!(
+            parse_http(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap()
+                .status,
+            200
+        );
+    }
+
+    #[test]
+    fn call_snapshot_requires_explicit_idle() {
+        assert!(serde_json::from_value::<CallStatus>(json!({"history":[]})).is_err());
+        assert!(serde_json::from_value::<CallStatus>(json!({"active":{"id":"x"}})).is_err());
+        assert!(serde_json::from_value::<CallStatus>(json!({"active":null}))
+            .unwrap()
+            .active
+            .is_none());
+    }
+
+    #[test]
+    fn ack_handles_standalone_and_idempotent_avf_receipts_only() {
+        let accepts = |s: &str| SignedClient::post_receipt("/api/sms/ack", s.as_bytes()).is_ok();
+        assert!(accepts(r#"{"accepted":true}"#));
+        assert!(accepts(r#"{"acknowledged":0}"#));
+        for bad in [
+            "{}",
+            r#"{"accepted":1}"#,
+            r#"{"acknowledged":false}"#,
+            r#"{"acknowledged":-1}"#,
+        ] {
+            assert!(!accepts(bad));
+        }
+    }
+
+    #[test]
     fn sms_identity_prefers_delivery_id() {
         let message = SmsMessage {
             sender: "10086".into(),
             content: "hi".into(),
             timestamp: "2026-01-01T00:00:00Z".into(),
             delivery_id: Some("abc".into()),
+            source_agent_id: None,
             direction: Some("incoming".into()),
             sim_slot: None,
         };

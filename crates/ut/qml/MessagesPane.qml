@@ -57,6 +57,7 @@ Item {
                 anchors.rightMargin: units.gu(2)
                 Label {
                     color: "#edf2f5"
+                    textFormat: Text.PlainText
                     text: pane.appRoot ? pane.appRoot.displayName(modelData.sender)
                                        : (modelData.sender || "")
                 }
@@ -64,6 +65,7 @@ Item {
                     width: parent.width
                     color: "#8ba0ae"
                     elide: Text.ElideRight
+                    textFormat: Text.PlainText
                     text: modelData.preview || ""
                 }
             }

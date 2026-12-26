@@ -83,7 +83,7 @@ Page {
                 objectName: "refreshAction"
                 width: parent.width
                 height: units.gu(5)
-                onClicked: Api.post("/refresh", {}, function () { page.appRoot.refreshState() })
+                onClicked: Api.post("/refresh", {}, page.appRoot.done)
                 Rectangle {
                     anchors.fill: parent
                     radius: units.gu(1)
@@ -100,7 +100,7 @@ Page {
                 width: parent.width
                 height: units.gu(5)
                 visible: page.appRoot && page.appRoot.paired
-                onClicked: Api.post("/unpair", {}, function () { page.appRoot.refreshState() })
+                onClicked: Api.post("/unpair", {}, page.appRoot.done)
                 Rectangle {
                     anchors.fill: parent
                     radius: units.gu(1)

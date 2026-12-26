@@ -1,1106 +1,491 @@
-//! Persistent store, VoWLAN session, mock mode and snapshot for the QML bridge.
+//! VoWLAN session, persistent inbox and QML snapshot.
+//! `state` protects short transitions only. Never wait for a network response
+//! with it held. Commands carry the UI's call identity; poll and PCM results
+//! are discarded when their session/command epoch has been superseded.
+
+mod calls;
+mod store;
 
 use airsim_audio::CallAudio;
-use airsim_protocol::{
-    pair_manually, CallRecord, CallStatus, Credential, Endpoint, ProtocolError, SignedClient,
-    SmsMessage,
-};
-use serde::{Deserialize, Serialize};
+use airsim_protocol::{pair_manually, CallRecord, Credential, Endpoint, SignedClient, SmsMessage};
 use serde_json::{json, Value};
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+use store::{StoreData, StoredPairing};
 use uuid::Uuid;
 
-const STORE_FILE: &str = "store.json";
-const SMS_LIMIT: usize = 400;
-const HISTORY_LIMIT: usize = 80;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct StoredPairing {
-    agent_id: String,
-    device_name: Option<String>,
-    host: String,
-    control_port: u16,
-    pcm_port: u16,
-    secret: String,
-    clock_offset: f64,
-    phone_number: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
-struct StoreData {
-    pairing: Option<StoredPairing>,
-    #[serde(default)]
-    pairing_client_id: Option<String>,
-    sms: Vec<SmsMessage>,
-    recents: Vec<CallRecord>,
-    deleted_sms: Vec<String>,
-}
-
-#[derive(Clone, Debug, Default)]
-struct LiveState {
-    online: bool,
+#[derive(Default)]
+struct State {
+    store: StoreData,
+    client: Option<Arc<SignedClient>>,
+    epoch: u64,
+    revision: u64,
+    scoped: bool,
+    owned: bool,
     connecting: bool,
-    device_name: String,
-    phone_number: String,
-    agent_id: String,
+    status: String,
     error: String,
-    status_text: String,
     dial_number: String,
     compose_number: String,
     compose_body: String,
-    sms_draft_sender: String,
     selected_tab: String,
     call: Option<CallRecord>,
-    call_audio_active: bool,
-    call_muted: bool,
-    pcm_ready: bool,
-    mock: bool,
-    scoped_pcm: bool,
-    owned_dial: bool,
-    awaiting_dial: bool,
-    backend_id: String,
-    android_id: String,
     blocked_id: String,
+    awaiting: Option<Instant>,
+    answered: bool,
+    muted: bool,
+    pcm_ready: bool,
+    pcm_attempts: u8,
+    pcm_deadline: Option<Instant>,
+    pcm_retry: Option<Instant>,
 }
 
 pub struct App {
-    data_dir: PathBuf,
-    store: Mutex<StoreData>,
-    live: Mutex<LiveState>,
-    client: Mutex<Option<SignedClient>>,
+    dir: PathBuf,
+    state: Mutex<State>,
+    // A single Telecom command or pairing change may be in flight. Status
+    // snapshots stay readable and the poller never holds this over a long poll.
+    command: Mutex<()>,
+    sms_send: Mutex<()>,
+    sms_fetch: Mutex<()>,
     audio: CallAudio,
     mock: bool,
-    mock_revision: Mutex<u64>,
-    last_event_revision: Mutex<u64>,
-    stop_poll: Arc<Mutex<bool>>,
 }
 
 impl App {
-    pub fn open(data_dir: PathBuf, mock: bool) -> Self {
-        std::fs::create_dir_all(&data_dir).ok();
-        let store = load_store(&data_dir);
-        let mut live = LiveState {
+    pub fn open(dir: PathBuf, mock: bool) -> Self {
+        let mut state = State {
             selected_tab: "dial".into(),
-            mock,
-            status_text: if mock {
-                "演示模式".into()
-            } else if store.pairing.is_some() {
-                "正在连接…".into()
-            } else {
-                "尚未配对".into()
-            },
-            ..LiveState::default()
+            ..State::default()
         };
-        if let Some(pairing) = &store.pairing {
-            live.agent_id = pairing.agent_id.clone();
-            live.device_name = pairing
-                .device_name
-                .clone()
-                .unwrap_or_else(|| "Android".into());
-            live.phone_number = pairing.phone_number.clone().unwrap_or_default();
+        if mock {
+            // Smoke tests must never read, dump or overwrite the user's inbox.
+            state.store = StoreData::demo();
+            state.status = "VoWLAN 在线 · 演示".into();
+        } else {
+            match StoreData::load(&dir) {
+                Ok(data) => state.store = data,
+                Err(_) => {
+                    state.store.read_only = true;
+                    state.error = "无法读取本地记录，已停止覆盖原文件".into();
+                }
+            }
+            state.status = if state.store.pairing.is_some() {
+                "正在连接…"
+            } else {
+                "尚未配对"
+            }
+            .into();
         }
-        let app = Self {
-            data_dir,
-            store: Mutex::new(store),
-            live: Mutex::new(live),
-            client: Mutex::new(None),
+        Self {
+            dir,
+            state: Mutex::new(state),
+            command: Mutex::new(()),
+            sms_send: Mutex::new(()),
+            sms_fetch: Mutex::new(()),
             audio: CallAudio::new(),
             mock,
-            mock_revision: Mutex::new(1),
-            last_event_revision: Mutex::new(0),
-            stop_poll: Arc::new(Mutex::new(false)),
-        };
-        app.ensure_pairing_client_id();
-        if mock {
-            app.seed_mock();
-        } else if app.store.lock().unwrap().pairing.is_some() {
-            app.reconnect();
-        }
-        if !mock {
-            app.start_poller();
-        }
-        app
-    }
-
-    fn start_poller(&self) {
-        // Real polling is driven from the API wait loop so HTTP handlers stay
-        // responsive. This flag only lets tests/stop paths skip work.
-        *self.stop_poll.lock().unwrap() = false;
-    }
-
-    pub fn pump(&self) {
-        if self.mock || *self.stop_poll.lock().unwrap() {
-            return;
-        }
-        // Short health/status refresh; long-poll lives in poll_once().
-    }
-
-    fn seed_mock(&self) {
-        let mut store = self.store.lock().unwrap();
-        if store.pairing.is_none() {
-            store.pairing = Some(StoredPairing {
-                agent_id: "mock-agent".into(),
-                device_name: Some("演示安卓".into()),
-                host: "192.168.1.8".into(),
-                control_port: 18080,
-                pcm_port: 18081,
-                secret: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
-                clock_offset: 0.0,
-                phone_number: Some("13800138000".into()),
-            });
-        }
-        if store.sms.is_empty() {
-            store.sms.push(SmsMessage {
-                sender: "10086".into(),
-                content: "您的验证码是 482916，5 分钟内有效。".into(),
-                timestamp: "2026-01-02T08:12:00Z".into(),
-                delivery_id: Some("mock-1".into()),
-                direction: Some("incoming".into()),
-                sim_slot: Some("SIM 1".into()),
-            });
-            store.sms.push(SmsMessage {
-                sender: "10086".into(),
-                content: "收到，谢谢。".into(),
-                timestamp: "2026-01-02T08:13:00Z".into(),
-                delivery_id: Some("mock-2".into()),
-                direction: Some("outgoing".into()),
-                sim_slot: Some("SIM 1".into()),
-            });
-        }
-        if store.recents.is_empty() {
-            store.recents.push(CallRecord {
-                id: "mock-call-1".into(),
-                index: 1,
-                direction: "outgoing".into(),
-                state: "ended".into(),
-                number: Some("10086".into()),
-                missed: false,
-                android_id: Some("mock-call-1".into()),
-                started_at: Some("2026-01-02T07:01:00Z".into()),
-                updated_at: Some("2026-01-02T07:03:00Z".into()),
-                ended_at: Some("2026-01-02T07:03:00Z".into()),
-            });
-        }
-        let mut live = self.live.lock().unwrap();
-        live.online = true;
-        live.device_name = "演示安卓".into();
-        live.phone_number = "13800138000".into();
-        live.agent_id = "mock-agent".into();
-        live.status_text = "VoWLAN 在线 · 演示".into();
-        drop(live);
-        drop(store);
-        self.persist();
-    }
-
-    fn ensure_pairing_client_id(&self) {
-        let mut store = self.store.lock().unwrap();
-        if store
-            .pairing_client_id
-            .as_deref()
-            .filter(|id| id.len() == 36)
-            .is_some()
-        {
-            return;
-        }
-        store.pairing_client_id = Some(Uuid::new_v4().to_string().to_lowercase());
-        drop(store);
-        self.persist();
-    }
-
-    fn persist(&self) {
-        let store = self.store.lock().unwrap();
-        let path = self.data_dir.join(STORE_FILE);
-        if let Ok(bytes) = serde_json::to_vec_pretty(&*store) {
-            let _ = atomic_write(&path, &bytes);
         }
     }
 
-    fn reconnect(&self) {
-        let pairing = {
-            let store = self.store.lock().unwrap();
-            store.pairing.clone()
-        };
-        let Some(pairing) = pairing else { return };
-        if pairing.control_port < 1024 || pairing.pcm_port < 1024 {
-            let mut live = self.live.lock().unwrap();
-            live.online = false;
-            live.connecting = false;
-            live.status_text = "密钥已保存，直连网关未就绪".into();
-            return;
-        }
-        let mut live = self.live.lock().unwrap();
-        live.connecting = true;
-        live.error.clear();
-        live.status_text = "正在验证直连网关…".into();
-        drop(live);
-        match Endpoint::parse(&pairing.host, pairing.control_port, pairing.pcm_port)
-            .and_then(|endpoint| {
-                Credential::from_encoded(&pairing.secret, pairing.clock_offset)
-                    .map(|credential| SignedClient::new(endpoint, credential))
-            })
-            .and_then(|client| {
-                let identity = client.health()?;
-                Ok((client, identity))
-            }) {
-            Ok((client, identity)) => {
-                {
-                    let scoped = identity.scoped_pcm();
-                    let owned = identity.owned_dial();
-                    let mut live = self.live.lock().unwrap();
-                    live.online = true;
-                    live.connecting = false;
-                    live.agent_id = identity.agent_id.clone().unwrap_or(pairing.agent_id.clone());
-                    live.device_name = identity
-                        .device_name
-                        .or(pairing.device_name)
-                        .unwrap_or_else(|| "Android".into());
-                    live.phone_number = identity
-                        .phone_number
-                        .or(pairing.phone_number)
-                        .unwrap_or_default();
-                    live.scoped_pcm = scoped;
-                    live.owned_dial = owned;
-                    live.status_text = format!("VoWLAN 在线 · {}", live.device_name);
-                    live.error.clear();
-                }
-                *self.client.lock().unwrap() = Some(client);
-                self.refresh_from_network();
-            }
-            Err(error) => {
-                let mut live = self.live.lock().unwrap();
-                live.online = false;
-                live.connecting = false;
-                live.error = error.to_string();
-                live.status_text = "离线".into();
-            }
-        }
-    }
-
-    fn refresh_from_network(&self) {
-        let client = self.client.lock().unwrap().clone();
-        let Some(client) = client else { return };
-        if let Ok(status) = client.call_status() {
-            self.apply_call_status(status);
-        }
-        if let Ok(messages) = client.messages() {
-            self.ingest_sms(&client, messages);
-        }
-    }
-
-    fn apply_call_status(&self, status: CallStatus) {
-        let mut store = self.store.lock().unwrap();
-        if let Some(history) = status.history.clone() {
-            for record in history {
-                upsert_recent(&mut store.recents, record);
-            }
-        }
-        let mut live = self.live.lock().unwrap();
-        if live.awaiting_dial && status.active.is_none() {
-            drop(live);
-            drop(store);
-            self.persist();
-            return;
-        }
-        if let Some(active) = status.active.clone() {
-            upsert_recent(&mut store.recents, active.clone());
-            if !live.backend_id.is_empty() && live.backend_id != active.id {
-                drop(live);
-                drop(store);
-                self.persist();
-                return;
-            }
-            if !live.blocked_id.is_empty() && live.blocked_id == active.id {
-                drop(live);
-                drop(store);
-                self.persist();
-                return;
-            }
-            if active.is_terminal() {
-                live.call = None;
-                live.awaiting_dial = false;
-                if !live.backend_id.is_empty() {
-                    live.blocked_id = live.backend_id.clone();
-                }
-                live.backend_id.clear();
-                live.android_id.clear();
-                drop(live);
-                drop(store);
-                self.persist();
-                self.stop_pcm();
-                return;
-            }
-            if !active.is_ringing() && live.backend_id.is_empty() && !live.awaiting_dial {
-                drop(live);
-                drop(store);
-                self.persist();
-                return;
-            }
-            live.backend_id = active.id.clone();
-            live.android_id = active.android_id.clone().unwrap_or_default();
-            live.awaiting_dial = false;
-            live.blocked_id.clear();
-            live.call = Some(active.clone());
-            let need_pcm = if live.scoped_pcm {
-                active.state == "active" && !live.android_id.is_empty()
-            } else {
-                !active.is_ringing()
-            } && !live.pcm_ready;
-            drop(live);
-            drop(store);
-            self.persist();
-            if need_pcm {
-                self.ensure_pcm();
-            }
-            return;
-        }
-        let had_call = live.call.is_some() || !live.backend_id.is_empty();
-        live.call = None;
-        live.awaiting_dial = false;
-        if !live.backend_id.is_empty() {
-            live.blocked_id = live.backend_id.clone();
-        }
-        live.backend_id.clear();
-        live.android_id.clear();
-        drop(live);
-        drop(store);
-        self.persist();
-        if had_call {
-            self.stop_pcm();
-        }
-    }
-
-    fn ingest_sms(&self, client: &airsim_protocol::SignedClient, messages: Vec<SmsMessage>) {
-        let ids: Vec<String> = messages
-            .iter()
-            .filter_map(|m| m.delivery_id.clone().filter(|v| !v.is_empty()))
-            .collect();
-        self.merge_sms(messages);
-        let _ = client.ack_sms(&ids);
-    }
-
-    fn merge_sms(&self, messages: Vec<SmsMessage>) {
-        let mut store = self.store.lock().unwrap();
-        let deleted: std::collections::HashSet<_> =
-            store.deleted_sms.iter().cloned().collect();
-        for message in messages {
-            if message.content.is_empty() {
-                continue;
-            }
-            if deleted.contains(&message.identity()) {
-                continue;
-            }
-            if let Some(existing) = store
-                .sms
-                .iter_mut()
-                .find(|existing| existing.identity() == message.identity())
-            {
-                if existing.sim_slot.as_deref().unwrap_or("").is_empty() {
-                    if let Some(slot) = message.sim_slot.clone().filter(|v| !v.is_empty()) {
-                        existing.sim_slot = Some(slot);
-                    }
-                }
-                continue;
-            }
-            store.sms.push(message);
-        }
-        store.sms.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-        if store.sms.len() > SMS_LIMIT {
-            store.sms.truncate(SMS_LIMIT);
-        }
-        drop(store);
-        self.persist();
-    }
-
-    fn ensure_pcm(&self) {
+    fn save(&self, store: &StoreData) -> Result<(), String> {
         if self.mock {
-            let mut live = self.live.lock().unwrap();
-            live.pcm_ready = true;
-            live.call_audio_active = true;
-            return;
+            return Ok(());
         }
-        if self.live.lock().unwrap().pcm_ready {
-            return;
-        }
-        let client = self.client.lock().unwrap().clone();
-        let Some(client) = client else { return };
-        let (scoped, agent, backend, android) = {
-            let live = self.live.lock().unwrap();
-            (
-                live.scoped_pcm,
-                live.agent_id.clone(),
-                live.backend_id.clone(),
-                live.android_id.clone(),
-            )
+        store
+            .save(&self.dir)
+            .map_err(|_| "本地记录写入失败，请检查存储空间".to_string())
+    }
+
+    fn replace_pairing(&self, pairing: Option<StoredPairing>) -> Result<(), String> {
+        let mut s = self.state.lock().unwrap();
+        let mut data = s.store.clone();
+        data.pairing = pairing;
+        self.save(&data)?;
+        self.reset_call(&mut s);
+        let status = if data.pairing.is_some() {
+            "正在连接…"
+        } else {
+            "尚未配对"
         };
-        if scoped && (backend.is_empty() || android.is_empty()) {
-            return;
-        }
-        let endpoint = client.endpoint().clone();
-        let mut last_error = None;
-        let deadline = Instant::now() + Duration::from_secs(12);
-        for attempt in 0..=3 {
-            if attempt > 0 {
-                if !scoped || Instant::now() >= deadline {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(250 * (1 << (attempt - 1))));
-                match client.confirm_active(&backend, &android) {
-                    Ok(true) => {}
-                    _ => continue,
-                }
-                if Instant::now() >= deadline {
-                    break;
-                }
-            }
-            let handshake = if scoped {
-                match client.pcm_call_handshake_line(&agent, &backend, &android) {
-                    Ok(v) => v,
-                    Err(error) => {
-                        last_error = Some(error.to_string());
-                        break;
-                    }
-                }
-            } else {
-                match client.pcm_handshake_line() {
-                    Ok(v) => v,
-                    Err(error) => {
-                        last_error = Some(error.to_string());
-                        break;
-                    }
-                }
-            };
-            match connect_pcm(&endpoint.host, endpoint.pcm_port, handshake.as_bytes()) {
-                Ok(stream) => {
-                    if let Err(error) = self.audio.start(stream) {
-                        last_error = Some(error);
-                        break;
-                    }
-                    let mut live = self.live.lock().unwrap();
-                    live.pcm_ready = true;
-                    live.call_audio_active = true;
-                    live.error.clear();
-                    return;
-                }
-                Err(error) => last_error = Some(error),
-            }
-        }
-        if let Some(error) = last_error {
-            self.live.lock().unwrap().error = error;
-        }
-    }
-
-    fn stop_pcm(&self) {
-        self.audio.stop();
-        let mut live = self.live.lock().unwrap();
-        live.pcm_ready = false;
-        live.call_audio_active = false;
-        live.call_muted = false;
-    }
-
-    pub fn snapshot(&self) -> Value {
-        let store = self.store.lock().unwrap();
-        let live = self.live.lock().unwrap();
-        let conversations = group_sms(&store.sms);
-        json!({
-            "online": live.online,
-            "connecting": live.connecting,
-            "mock": live.mock,
-            "status": live.status_text,
-            "error": live.error,
-            "deviceName": live.device_name,
-            "phoneNumber": live.phone_number,
-            "agentId": live.agent_id,
-            "paired": store.pairing.is_some(),
-            "host": store.pairing.as_ref().map(|p| p.host.clone()).unwrap_or_default(),
-            "controlPort": store.pairing.as_ref().map(|p| p.control_port).unwrap_or(0),
-            "pcmPort": store.pairing.as_ref().map(|p| p.pcm_port).unwrap_or(0),
-            "dialNumber": live.dial_number,
-            "composeNumber": live.compose_number,
-            "composeBody": live.compose_body,
-            "selectedTab": live.selected_tab,
-            "call": live.call.as_ref().map(call_json),
-            "callAudioActive": live.call_audio_active,
-            "callMuted": live.call_muted,
-            "pcmReady": live.pcm_ready,
-            "captureOk": self.audio.capture_ok(),
-            "playbackOk": self.audio.playback_ok(),
-            "audioError": self.audio.last_error(),
-            "recents": store.recents.iter().map(call_json).collect::<Vec<_>>(),
-            "sms": store.sms.iter().map(sms_json).collect::<Vec<_>>(),
-            "conversations": conversations,
-            "smsDraftSender": live.sms_draft_sender,
-        })
-    }
-
-    pub fn set_tab(&self, tab: &str) {
-        self.live.lock().unwrap().selected_tab = tab.to_string();
-    }
-
-    pub fn set_dial_number(&self, number: &str) {
-        self.live.lock().unwrap().dial_number = sanitize_number(number);
-    }
-
-    pub fn set_compose(&self, number: Option<&str>, body: Option<&str>) {
-        let mut live = self.live.lock().unwrap();
-        if let Some(number) = number {
-            live.compose_number = sanitize_number(number);
-        }
-        if let Some(body) = body {
-            live.compose_body = body.chars().take(480).collect();
-        }
+        *s = State {
+            store: data,
+            epoch: s.epoch + 1,
+            selected_tab: "dial".into(),
+            status: status.into(),
+            ..State::default()
+        };
+        Ok(())
     }
 
     pub fn pair(&self, host: &str, port: u16, code: &str) -> Result<(), String> {
         if self.mock {
-            self.seed_mock();
             return Ok(());
         }
-        self.live.lock().unwrap().connecting = true;
-        self.ensure_pairing_client_id();
-        let client_id = self
-            .store
-            .lock()
-            .unwrap()
-            .pairing_client_id
-            .clone();
-        match pair_manually(host, port, code, client_id.as_deref()) {
-            Ok(result) => {
-                {
-                    let mut store = self.store.lock().unwrap();
-                    store.pairing = Some(StoredPairing {
-                        agent_id: result.agent_id.clone(),
-                        device_name: result.device_name.clone(),
-                        host: result
-                            .endpoint
-                            .as_ref()
-                            .map(|e| e.host.clone())
-                            .unwrap_or_else(|| host.to_string()),
-                        control_port: result.endpoint.as_ref().map(|e| e.control_port).unwrap_or(0),
-                        pcm_port: result.endpoint.as_ref().map(|e| e.pcm_port).unwrap_or(0),
-                        secret: result.credential.encoded(),
-                        clock_offset: result.credential.clock_offset,
-                        phone_number: None,
-                    });
-                }
-                self.persist();
-                if let Some(endpoint) = result.endpoint {
-                    *self.client.lock().unwrap() =
-                        Some(SignedClient::new(endpoint, result.credential));
-                    self.reconnect();
-                } else {
-                    let mut live = self.live.lock().unwrap();
-                    live.connecting = false;
-                    live.online = false;
-                    live.agent_id = result.agent_id;
-                    live.device_name = result.device_name.unwrap_or_else(|| "Android".into());
-                    live.status_text = "密钥已保存，直连网关未就绪".into();
-                    live.error.clear();
-                }
-                Ok(())
+        let _guard = self.command.try_lock().map_err(|_| "正在执行其他操作")?;
+        let _sms = self.sms_send.try_lock().map_err(|_| "正在发送短信")?;
+        let id = {
+            let mut s = self.state.lock().unwrap();
+            if s.call.is_some() {
+                return Err("请在通话结束后配对".into());
             }
-            Err(error) => {
-                let mut live = self.live.lock().unwrap();
-                live.connecting = false;
-                live.error = error.to_string();
-                Err(error.to_string())
-            }
+            let id = s
+                .store
+                .pairing_client_id
+                .as_deref()
+                .and_then(|v| Uuid::parse_str(v).ok())
+                .filter(|v| v.get_version_num() == 4 && v.get_variant() == uuid::Variant::RFC4122)
+                .unwrap_or_else(Uuid::new_v4)
+                .to_string();
+            s.store.pairing_client_id = Some(id.clone());
+            self.save(&s.store)?;
+            s.connecting = true;
+            id
+        };
+        let result = pair_manually(host, port, code, Some(&id))
+            .map_err(|e| e.to_string())
+            .and_then(|r| {
+                // A signed receipt alone is a saved pairing, not proof of reachability.
+                // Re-use only an already verified route to this very same phone.
+                let prior = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .store
+                    .pairing
+                    .clone()
+                    .filter(|p| p.agent_id == r.agent_id && p.host == host.trim());
+                let (control_port, pcm_port) = r
+                    .endpoint
+                    .map(|e| (e.control_port, e.pcm_port))
+                    .or_else(|| prior.map(|p| (p.control_port, p.pcm_port)))
+                    .unwrap_or_default();
+                self.replace_pairing(Some(StoredPairing {
+                    agent_id: r.agent_id,
+                    device_name: r.device_name,
+                    host: host.trim().into(),
+                    control_port,
+                    pcm_port,
+                    secret: r.credential.encoded(),
+                    clock_offset: r.credential.clock_offset,
+                    phone_number: None,
+                }))
+            });
+        let mut s = self.state.lock().unwrap();
+        s.connecting = false;
+        if let Err(e) = &result {
+            s.error = e.clone();
         }
+        result
     }
 
-    pub fn unpair(&self) {
-        self.stop_pcm();
-        *self.client.lock().unwrap() = None;
-        {
-            let mut store = self.store.lock().unwrap();
-            store.pairing = None;
+    pub fn unpair(&self) -> Result<(), String> {
+        let _guard = self.command.try_lock().map_err(|_| "正在执行其他操作")?;
+        let _sms = self.sms_send.try_lock().map_err(|_| "正在发送短信")?;
+        if self.state.lock().unwrap().call.is_some() {
+            return Err("请在通话结束后解除配对".into());
         }
-        self.persist();
-        let mut live = self.live.lock().unwrap();
-        live.online = false;
-        live.connecting = false;
-        live.agent_id.clear();
-        live.device_name.clear();
-        live.phone_number.clear();
-        live.status_text = "尚未配对".into();
-        live.call = None;
+        self.replace_pairing(None)
+    }
+
+    fn reconnect(&self) {
+        let (pair, epoch) = {
+            let mut s = self.state.lock().unwrap();
+            let Some(p) = s.store.pairing.clone() else {
+                return;
+            };
+            if s.connecting || s.client.is_some() {
+                return;
+            }
+            if s.call.is_some() && !self.audio.running() {
+                self.reset_call(&mut s);
+            }
+            if p.control_port == 0 || p.pcm_port == 0 {
+                s.status = "密钥已保存，网关就绪后请重新手动配对".into();
+                return;
+            }
+            s.connecting = true;
+            (p, s.epoch)
+        };
+        let result =
+            Endpoint::parse(&pair.host, pair.control_port, pair.pcm_port).and_then(|endpoint| {
+                let client = SignedClient::new(
+                    endpoint,
+                    Credential::from_encoded(&pair.secret, pair.clock_offset)?,
+                );
+                let health = client.health(&pair.agent_id)?;
+                Ok((client, health))
+            });
+        let _guard = self.command.lock().unwrap();
+        let mut s = self.state.lock().unwrap();
+        if s.epoch != epoch {
+            return;
+        }
+        s.connecting = false;
+        match result {
+            Ok((client, health)) => {
+                if s.call.is_some()
+                    && (s.scoped != health.scoped_pcm() || s.owned != health.owned_dial())
+                {
+                    self.reset_call(&mut s);
+                }
+                s.scoped = health.scoped_pcm();
+                s.owned = health.owned_dial();
+                let p = s.store.pairing.as_mut().unwrap();
+                if health.device_name.is_some() {
+                    p.device_name = health.device_name;
+                }
+                if health.phone_number.is_some() {
+                    p.phone_number = health.phone_number;
+                }
+                s.status = format!(
+                    "VoWLAN 在线 · {}",
+                    p.device_name.as_deref().unwrap_or("Android")
+                );
+                s.error.clear();
+                s.revision = 0;
+                s.client = Some(Arc::new(client));
+                s.epoch += 1;
+            }
+            Err(e) => {
+                s.status = "离线".into();
+                s.error = e.to_string();
+            }
+        }
     }
 
     pub fn refresh(&self) {
         if self.mock {
             return;
         }
-        if self.client.lock().unwrap().is_none() {
-            self.reconnect();
-        } else {
-            self.refresh_from_network();
+        self.reconnect();
+        let (client, epoch, revision) = {
+            let s = self.state.lock().unwrap();
+            (s.client.clone(), s.epoch, s.revision)
+        };
+        let Some(client) = client else { return };
+        if let Ok(status) = client.call_status() {
+            let _guard = self.command.lock().unwrap();
+            let mut s = self.state.lock().unwrap();
+            // A long poll may already have consumed a newer call while this GET was in flight.
+            if s.epoch != epoch || s.revision != revision {
+                return;
+            }
+            s.epoch += 1;
+            self.apply_status(&mut s, status);
         }
+        self.fetch_sms(&client);
     }
 
     pub fn poll_once(&self) {
         if self.mock {
-            return;
-        }
-        let after = *self.last_event_revision.lock().unwrap();
-        let client = self.client.lock().unwrap().clone();
-        let Some(client) = client else {
             std::thread::sleep(Duration::from_millis(400));
             return;
+        }
+        let (client, after, epoch, pending) = {
+            let s = self.state.lock().unwrap();
+            (s.client.clone(), s.revision, s.epoch, s.awaiting.is_some())
         };
-        let events = match client.wait_events(after, 8_000) {
-            Ok(events) => events,
-            Err(ProtocolError::Http(401, _)) => {
-                self.reconnect();
+        let Some(client) = client else {
+            self.refresh();
+            if self.state.lock().unwrap().client.is_none() {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            return;
+        };
+        let reply = client.wait_events(after, if pending { 1000 } else { 8000 });
+        let fetch = {
+            let _guard = self.command.lock().unwrap();
+            let mut s = self.state.lock().unwrap();
+            if epoch != s.epoch {
                 return;
             }
-            Err(_) => return,
-        };
-        *self.last_event_revision.lock().unwrap() = events.revision;
-        self.apply_call_status(events.call);
-        if events.sms_pending > 0 {
-            if let Ok(messages) = client.messages() {
-                self.ingest_sms(&client, messages);
-            }
-        }
-    }
-
-    pub fn dial(&self) -> Result<(), String> {
-        let number = self.live.lock().unwrap().dial_number.clone();
-        if number.is_empty() {
-            return Err("请输入号码".into());
-        }
-        if self.mock {
-            let record = CallRecord {
-                id: format!("mock-{}", Uuid::new_v4().simple()),
-                index: 0,
-                direction: "outgoing".into(),
-                state: "active".into(),
-                number: Some(number),
-                missed: false,
-                android_id: Some("mock".into()),
-                started_at: Some(now_iso()),
-                updated_at: Some(now_iso()),
-                ended_at: None,
-            };
-            self.live.lock().unwrap().call = Some(record.clone());
-            self.store.lock().unwrap().recents.insert(0, record);
-            self.persist();
-            self.ensure_pcm();
-            return Ok(());
-        }
-        let client = self
-            .client
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| "尚未连接安卓".to_string())?;
-        let (agent, owned, scoped) = {
-            let live = self.live.lock().unwrap();
-            (live.agent_id.clone(), live.owned_dial, live.scoped_pcm)
-        };
-        match client.dial(&number, owned, &agent) {
-            Ok(ids) => {
-                let awaiting = ids.is_none();
-                let (backend_id, android_id) = match ids {
-                    Some((android_id, backend_id)) => (backend_id, Some(android_id)),
-                    None => (format!("out-{}", Uuid::new_v4().simple()), None),
-                };
-                let record = CallRecord {
-                    id: backend_id.clone(),
-                    index: 0,
-                    direction: "outgoing".into(),
-                    state: "dialing".into(),
-                    number: Some(number),
-                    missed: false,
-                    android_id: android_id.clone(),
-                    started_at: Some(now_iso()),
-                    updated_at: Some(now_iso()),
-                    ended_at: None,
-                };
-                {
-                    let mut live = self.live.lock().unwrap();
-                    live.call = Some(record.clone());
-                    live.awaiting_dial = awaiting;
-                    if let Some(android) = &android_id {
-                        live.backend_id = backend_id;
-                        live.android_id = android.clone();
-                    }
+            match reply {
+                Ok(events) => {
+                    s.revision = events.revision;
+                    self.apply_status(&mut s, events.call);
+                    events.sms_pending > 0
                 }
-                self.store.lock().unwrap().recents.insert(0, record);
-                self.persist();
-                if !scoped {
-                    self.ensure_pcm();
-                }
-                Ok(())
-            }
-            Err(error) => Err(error.to_string()),
-        }
-    }
-
-    pub fn answer(&self) -> Result<(), String> {
-        if self.mock {
-            if let Some(call) = self.live.lock().unwrap().call.as_mut() {
-                call.state = "active".into();
-            }
-            self.ensure_pcm();
-            return Ok(());
-        }
-        let call_id = self
-            .live
-            .lock()
-            .unwrap()
-            .call
-            .as_ref()
-            .map(|c| c.id.clone());
-        let client = self
-            .client
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| "尚未连接安卓".to_string())?;
-        client
-            .answer(call_id.as_deref())
-            .map_err(|e| e.to_string())?;
-        self.ensure_pcm();
-        Ok(())
-    }
-
-    pub fn reject(&self) -> Result<(), String> {
-        self.end_call(true)
-    }
-
-    pub fn hangup(&self) -> Result<(), String> {
-        self.end_call(false)
-    }
-
-    fn end_call(&self, reject: bool) -> Result<(), String> {
-        let call_id = self
-            .live
-            .lock()
-            .unwrap()
-            .call
-            .as_ref()
-            .map(|c| c.id.clone());
-        if !self.mock {
-            if let Some(client) = self.client.lock().unwrap().clone() {
-                let result = if reject {
-                    client.reject(call_id.as_deref())
-                } else {
-                    client.hangup(call_id.as_deref())
-                };
-                if let Err(error) = result {
-                    return Err(error.to_string());
+                Err(e) => {
+                    s.client = None;
+                    s.epoch += 1;
+                    s.status = "离线".into();
+                    s.error = e.to_string();
+                    self.on_control_loss(&mut s);
+                    false
                 }
             }
+        };
+        if fetch {
+            self.fetch_sms(&client);
         }
-        self.stop_pcm();
-        if let Some(mut call) = self.live.lock().unwrap().call.take() {
-            call.state = "ended".into();
-            call.ended_at = Some(now_iso());
-            {
-                let mut live = self.live.lock().unwrap();
-                live.blocked_id = call.id.clone();
-                live.backend_id.clear();
-                live.android_id.clear();
-                live.awaiting_dial = false;
+    }
+
+    fn on_control_loss(&self, s: &mut State) {
+        // A V1 stream has no call binding; never resume it after a loss.
+        if !s.scoped || !self.audio.running() {
+            // A transient network error is not a rejection. Allow a fresh authenticated
+            // status to redisplay the same still-ringing call after reconnect.
+            if !s.answered && s.call.as_ref().is_some_and(|c| c.is_ringing()) {
+                s.call = None;
             }
-            upsert_recent(&mut self.store.lock().unwrap().recents, call);
-            self.persist();
+            self.reset_call(s);
         }
-        Ok(())
     }
 
-    pub fn dtmf(&self, digit: &str) -> Result<(), String> {
-        if digit.len() != 1 {
-            return Err("无效按键".into());
-        }
-        if self.mock {
-            return Ok(());
-        }
-        let call_id = self
-            .live
-            .lock()
-            .unwrap()
-            .call
-            .as_ref()
-            .map(|c| c.id.clone());
-        let client = self
-            .client
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| "尚未连接安卓".to_string())?;
-        client.dtmf(digit, call_id.as_deref()).map_err(|e| e.to_string())
-    }
-
-    pub fn set_muted(&self, muted: bool) -> Result<(), String> {
-        self.audio.set_muted(muted);
-        self.live.lock().unwrap().call_muted = muted;
-        if self.mock {
-            return Ok(());
-        }
-        if let Some(client) = self.client.lock().unwrap().clone() {
-            client.set_muted(muted).map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }
-
-    pub fn send_sms(&self) -> Result<(), String> {
-        let (number, body) = {
-            let live = self.live.lock().unwrap();
-            (live.compose_number.clone(), live.compose_body.clone())
+    fn fetch_sms(&self, client: &Arc<SignedClient>) {
+        // AVF ACK can delete SIM storage. Never race a second fetch/ACK from manual refresh.
+        let Ok(_fetch) = self.sms_fetch.try_lock() else {
+            return;
         };
-        if number.is_empty() || body.trim().is_empty() {
-            return Err("请填写号码和短信内容".into());
-        }
-        if !self.mock {
-            let client = self
-                .client
-                .lock()
-                .unwrap()
-                .clone()
-                .ok_or_else(|| "尚未连接安卓".to_string())?;
-            client.send_sms(&number, &body).map_err(|e| e.to_string())?;
-        }
-        let message = SmsMessage {
-            sender: number.clone(),
-            content: body.clone(),
-            timestamp: now_iso(),
-            delivery_id: Some(format!("local-{}", Uuid::new_v4().simple())),
-            direction: Some("outgoing".into()),
-            sim_slot: None,
+        let Ok(messages) = client.messages() else {
+            return;
         };
-        self.store.lock().unwrap().sms.insert(0, message);
-        self.live.lock().unwrap().compose_body.clear();
-        self.persist();
-        Ok(())
-    }
-
-    pub fn delete_sms(&self, identity: &str) {
-        let mut store = self.store.lock().unwrap();
-        store.sms.retain(|m| m.identity() != identity);
-        if !store.deleted_sms.iter().any(|v| v == identity) {
-            store.deleted_sms.push(identity.to_string());
-        }
-        drop(store);
-        self.persist();
-    }
-
-    pub fn start_incoming_mock(&self, number: &str) {
-        if !self.mock {
+        if messages.is_empty() {
             return;
         }
-        let record = CallRecord {
-            id: format!("mock-in-{}", Uuid::new_v4().simple()),
-            index: 0,
-            direction: "incoming".into(),
-            state: "incoming".into(),
-            number: Some(sanitize_number(number)),
-            missed: false,
-            android_id: Some("mock".into()),
-            started_at: Some(now_iso()),
-            updated_at: Some(now_iso()),
-            ended_at: None,
-        };
-        self.live.lock().unwrap().call = Some(record);
-        *self.mock_revision.lock().unwrap() += 1;
-    }
-}
-
-fn load_store(dir: &Path) -> StoreData {
-    let path = dir.join(STORE_FILE);
-    std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
-}
-
-fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(tmp, path)
-}
-
-fn sanitize_number(value: &str) -> String {
-    let allowed = "+*#0123456789";
-    let mut out = String::new();
-    for (i, ch) in value.chars().enumerate() {
-        if allowed.contains(ch) {
-            if ch == '+' && i != 0 {
-                continue;
+        let ids = {
+            let mut s = self.state.lock().unwrap();
+            if !s
+                .client
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, client))
+            {
+                return;
             }
-            out.push(ch);
-            if out.len() >= 64 {
+            let mut data = s.store.clone();
+            let ids = data.merge_sms(messages);
+            if let Err(e) = self.save(&data) {
+                s.error = e;
+                return;
+            }
+            s.store = data;
+            ids
+        };
+        for batch in ids.chunks(64) {
+            let current = self.state.lock().unwrap().client.clone();
+            if !current.as_ref().is_some_and(|c| Arc::ptr_eq(c, client)) {
+                break;
+            }
+            if client.ack_sms(batch).is_err() {
+                let mut s = self.state.lock().unwrap();
+                if s.client.as_ref().is_some_and(|c| Arc::ptr_eq(c, client)) {
+                    s.error = "短信已保存，安卓端收件确认待重试".into();
+                }
                 break;
             }
         }
     }
-    out
-}
 
-fn now_iso() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    format!("{secs}")
-}
+    pub fn send_sms(&self, number: &str, body: &str) -> Result<(), String> {
+        let _sending = self.sms_send.try_lock().map_err(|_| "正在发送短信")?;
+        let number = number.trim();
+        if number.is_empty()
+            || sanitize_number(number) != number
+            || body.trim().is_empty()
+            || body.chars().count() > 480
+        {
+            return Err("请检查收件号码和短信内容（最多 480 字）".into());
+        }
+        let (client, agent) = {
+            let s = self.state.lock().unwrap();
+            (
+                s.client.clone(),
+                s.store.pairing.as_ref().map(|p| p.agent_id.clone()),
+            )
+        };
+        if !self.mock
+            && !client
+                .ok_or("尚未连接安卓")?
+                .send_sms(number, body)
+                .map_err(|e| e.to_string())?
+        {
+            return Err("安卓端未确认已发送，请勿重复发送".into());
+        }
+        let mut s = self.state.lock().unwrap();
+        s.store.sms.insert(
+            0,
+            SmsMessage {
+                sender: number.into(),
+                content: body.into(),
+                timestamp: store::now_iso(),
+                delivery_id: Some(format!("local-{}", Uuid::new_v4())),
+                direction: Some("outgoing".into()),
+                sim_slot: None,
+                source_agent_id: agent,
+            },
+        );
+        s.store.sms.truncate(400);
+        if s.compose_number == number && s.compose_body == body {
+            s.compose_body.clear();
+        }
+        if self.save(&s.store).is_err() {
+            s.error = "短信已发出，但未能保存本机副本".into();
+        }
+        Ok(())
+    }
 
-fn upsert_recent(recents: &mut Vec<CallRecord>, record: CallRecord) {
-    recents.retain(|existing| existing.id != record.id);
-    recents.insert(0, record);
-    recents.truncate(HISTORY_LIMIT);
-}
+    pub fn delete_sms(&self, identity: &str) -> Result<(), String> {
+        let mut s = self.state.lock().unwrap();
+        let mut data = s.store.clone();
+        data.sms.retain(|m| m.identity() != identity);
+        if data.sms.len() == s.store.sms.len() {
+            return Ok(());
+        }
+        data.deleted_sms.push(identity.into());
+        self.save(&data)?;
+        s.store = data;
+        Ok(())
+    }
 
-fn call_json(record: &CallRecord) -> Value {
-    json!({
-        "id": record.id,
-        "index": record.index,
-        "direction": record.direction,
-        "state": record.state,
-        "number": record.display_number(),
-        "missed": record.missed,
-        "androidId": record.android_id,
-        "startedAt": record.started_at,
-        "updatedAt": record.updated_at,
-        "endedAt": record.ended_at,
-        "terminal": record.is_terminal(),
-    })
-}
-
-fn sms_json(message: &SmsMessage) -> Value {
-    json!({
-        "id": message.identity(),
-        "sender": message.sender,
-        "content": message.content,
-        "timestamp": message.timestamp,
-        "deliveryId": message.delivery_id,
-        "direction": message.direction,
-        "outgoing": message.is_outgoing(),
-        "simSlot": message.sim_slot,
-    })
-}
-
-fn group_sms(messages: &[SmsMessage]) -> Vec<Value> {
-    let mut groups: Vec<(String, SmsMessage)> = Vec::new();
-    for message in messages {
-        if !groups.iter().any(|(sender, _)| sender == &message.sender) {
-            groups.push((message.sender.clone(), message.clone()));
+    pub fn set_tab(&self, tab: &str) {
+        self.state.lock().unwrap().selected_tab = tab.into();
+    }
+    pub fn set_dial_number(&self, number: &str) {
+        self.state.lock().unwrap().dial_number = sanitize_number(number);
+    }
+    pub fn set_compose(&self, number: Option<&str>, body: Option<&str>) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(n) = number {
+            s.compose_number = n.into();
+        }
+        if let Some(b) = body {
+            s.compose_body = b.into();
         }
     }
-    groups
-        .into_iter()
-        .map(|(sender, last)| {
-            json!({
-                "sender": sender,
-                "preview": last.content,
-                "timestamp": last.timestamp,
-                "outgoing": last.is_outgoing(),
-            })
+
+    pub fn snapshot(&self) -> Value {
+        let s = self.state.lock().unwrap();
+        let pair = s.store.pairing.as_ref();
+        let ready = s.pcm_ready && (self.mock || self.audio.running());
+        json!({
+            "online": s.client.is_some() || (self.mock && pair.is_some()), "connecting": s.connecting,
+            "mock": self.mock, "status": s.status, "error": s.error,
+            "deviceName": pair.and_then(|p| p.device_name.as_deref()), "phoneNumber": pair.and_then(|p| p.phone_number.as_deref()),
+            "agentId": pair.map(|p| &p.agent_id), "paired": pair.is_some(), "host": pair.map(|p| &p.host),
+            "controlPort": pair.map(|p| p.control_port), "pcmPort": pair.map(|p| p.pcm_port),
+            "dialNumber": s.dial_number, "composeNumber": s.compose_number, "composeBody": s.compose_body,
+            "selectedTab": s.selected_tab, "call": s.call.as_ref().map(store::call_json),
+            "callAudioActive": ready, "callMuted": s.muted, "pcmReady": ready,
+            "captureOk": self.audio.capture_ok(), "playbackOk": self.audio.playback_ok(), "audioError": self.audio.last_error(),
+            "recents": s.store.recents.iter().map(store::call_json).collect::<Vec<_>>(),
+            "sms": s.store.sms.iter().map(store::sms_json).collect::<Vec<_>>(),
+            "conversations": store::group_sms(&s.store.sms), "smsDraftSender": "",
         })
+    }
+}
+
+fn sanitize_number(value: &str) -> String {
+    value
+        .chars()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            (c.is_ascii_digit() || c == '*' || c == '#' || (i == 0 && c == '+')).then_some(c)
+        })
+        .take(64)
         .collect()
 }
 
-fn connect_pcm(host: &str, port: u16, handshake: &[u8]) -> Result<TcpStream, String> {
-    use std::net::ToSocketAddrs;
-    let addr = (host, port)
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut addrs| addrs.find(|a| a.is_ipv4()))
-        .ok_or_else(|| "无法解析 PCM 地址".to_string())?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(8))
-        .map_err(|e| format!("连接 PCM 失败：{e}"))?;
-    let _ = stream.set_nodelay(true);
-    stream
-        .write_all(handshake)
-        .map_err(|e| format!("PCM 握手发送失败：{e}"))?;
-    stream.flush().ok();
-    let mut ready = [0u8; 11];
-    let deadline = Instant::now() + Duration::from_secs(8);
-    let mut got = 0usize;
-    while got < ready.len() {
-        if Instant::now() > deadline {
-            return Err("等待 AIRSIMREADY 超时".into());
-        }
-        match stream.read(&mut ready[got..]) {
-            Ok(0) => return Err("PCM 连接已关闭".into()),
-            Ok(n) => got += n,
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => return Err(format!("读取 AIRSIMREADY 失败：{e}")),
-        }
-    }
-    if &ready != b"AIRSIMREADY" {
-        return Err("PCM 握手被拒绝".into());
-    }
-    Ok(stream)
-}
-
-/// Optional in-process PCM echo for `--mock-server` audio checks.
-pub fn spawn_mock_pcm_server() -> Option<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0").ok()?;
-    let port = listener.local_addr().ok()?.port();
-    thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let mut stream = stream;
-            let mut preface = Vec::new();
-            let mut tmp = [0u8; 256];
-            loop {
-                match stream.read(&mut tmp) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        preface.extend_from_slice(&tmp[..n]);
-                        if preface.contains(&b'\n') {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            if stream.write_all(b"AIRSIMREADY").is_err() {
-                continue;
-            }
-            let mut buf = [0u8; 320];
-            while stream.read_exact(&mut buf).is_ok() {
-                if stream.write_all(&buf).is_err() {
-                    break;
-                }
-            }
-        }
-    });
-    Some(port)
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sanitize_keeps_leading_plus() {
-        assert_eq!(sanitize_number("+86 138-0013-8000"), "+8613800138000");
-        assert_eq!(sanitize_number("10086abc"), "10086");
-    }
-
-    #[test]
-    fn mock_store_round_trip() {
-        let dir = std::env::temp_dir().join(format!("airsim-{}", Uuid::new_v4().simple()));
-        let app = App::open(dir.clone(), true);
-        let snap = app.snapshot();
-        assert_eq!(snap["online"], true);
-        assert!(snap["conversations"].as_array().unwrap().len() >= 1);
-        app.set_dial_number("10086");
-        app.dial().unwrap();
-        assert_eq!(app.snapshot()["call"]["state"], "active");
-        app.hangup().unwrap();
-        assert!(app.snapshot()["call"].is_null());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
+mod tests;

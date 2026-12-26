@@ -2,6 +2,9 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+        return; // Host tests do not open or link the Ubuntu PulseAudio backend.
+    }
     let out = std::env::var("OUT_DIR").unwrap();
     let libdir = Path::new("/usr/lib/arm-linux-gnueabihf");
     for (name, soname) in [

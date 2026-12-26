@@ -47,6 +47,48 @@ MainView {
     property bool dumped: false
     property int localeRevision: 0
     property int stateRequestSerial: 0
+    property bool statePending: false
+    function isCurrent(page) { return pageStack.currentPage === page }
+    property string actionError: ""
+    property bool dialing: false
+    property bool sending: false
+    property bool dialEdited: false
+    property var tones: []
+    property bool toneBusy: false
+    function done(status, data) {
+        root.actionError = status === 200 ? "" : (data && data.error ? data.error.message : "操作未确认")
+        root.refreshState()
+    }
+    function dial(number) {
+        if (root.dialing || root.call) return
+        root.dialing = true
+        var clean = String(number || "").replace(/[ ()-]/g, "")
+        Api.post("/dial", { number: clean }, function (status, data) {
+            root.dialing = false
+            root.done(status, data)
+        })
+    }
+    function send(number, body, success) {
+        if (root.sending) return
+        root.sending = true
+        Api.post("/sms/send", { number: String(number || "").replace(/[ ()-]/g, ""), body: body }, function (status, data) {
+            root.sending = false
+            root.done(status, data)
+            if (status === 200) success()
+        })
+    }
+    function control(action, value) {
+        if (root.call) Api.post(action, {callId: root.call.id, value: value}, root.done)
+    }
+    function sendNextTone() {
+        if (root.toneBusy || !root.tones.length) return
+        root.toneBusy = true
+        Api.post("/dtmf", root.tones.shift(), function (status, data) {
+            root.toneBusy = false
+            root.done(status, data)
+            root.sendNextTone()
+        })
+    }
     property string currentPage: "tabs"
 
     Loader {
@@ -87,10 +129,13 @@ MainView {
         root.host = data.host || ""
         root.controlPort = data.controlPort || 0
         root.pcmPort = data.pcmPort || 0
-        root.dialNumber = data.dialNumber || ""
-        root.composeNumber = data.composeNumber || ""
-        root.composeBody = data.composeBody || ""
-        root.selectedTab = data.selectedTab || root.selectedTab
+        if (!root.dialEdited) root.dialNumber = data.dialNumber || ""
+        // Navigation and drafts belong to QML; older HTTP snapshots must not change recipients.
+        if (!root.booted) {
+            root.composeNumber = data.composeNumber || ""
+            root.composeBody = data.composeBody || ""
+            root.selectedTab = data.selectedTab || root.selectedTab
+        }
         root.call = data.call || null
         root.callAudioActive = !!data.callAudioActive
         root.callMuted = !!data.callMuted
@@ -106,9 +151,11 @@ MainView {
     }
 
     function refreshState(cb) {
+        root.statePending = true
         var token = ++root.stateRequestSerial
         Api.get("/state", function (status, data) {
             if (token !== root.stateRequestSerial) return
+            root.statePending = false
             if (status === 200 && data) root.applyState(data)
             if (cb) cb(status === 200 && !!data)
         })
@@ -167,13 +214,28 @@ MainView {
 
     PageStack { id: pageStack; anchors.fill: parent }
 
+    Label {
+        anchors.bottom: parent.bottom
+        anchors.horizontalCenter: parent.horizontalCenter
+        z: 50
+        width: parent.width - units.gu(2)
+        horizontalAlignment: Text.AlignHCenter
+        wrapMode: Text.Wrap
+        color: "#ff8888"
+        text: root.actionError || (root.call ? root.errorMessage : "")
+        visible: text.length > 0
+    }
+    Timer { id: errorTimer; interval: 5000; onTriggered: root.actionError = "" }
+    onActionErrorChanged: if (actionError) errorTimer.restart()
+
     Rectangle {
         objectName: "rootCallOverlay"
+        MouseArea { anchors.fill: parent }
         anchors.fill: parent
         visible: !!(root.call)
         z: 30
         color: "#0d1318"
-        readonly property bool ringing: root.call && root.call.direction === "incoming"
+        readonly property bool ringing: !!root.call && root.call.direction === "incoming"
                 && (root.call.state === "incoming" || root.call.state === "ringing")
         Column {
             anchors.centerIn: parent
@@ -185,6 +247,7 @@ MainView {
                 horizontalAlignment: Text.AlignHCenter
                 color: "#edf2f5"
                 font.pixelSize: FontUtils.sizeToPixels("x-large")
+                textFormat: Text.PlainText
                 text: root.call ? root.displayName(root.call.number) : ""
             }
             Label {
@@ -204,7 +267,7 @@ MainView {
                     objectName: "rootAnswerButton"
                     width: units.gu(12)
                     height: units.gu(6)
-                    onClicked: Api.post("/answer", {}, function () { root.refreshState() })
+                    onClicked: root.control("/answer")
                     Rectangle {
                         anchors.fill: parent
                         radius: height / 2
@@ -216,7 +279,7 @@ MainView {
                     objectName: "rootRejectButton"
                     width: units.gu(12)
                     height: units.gu(6)
-                    onClicked: Api.post("/reject", {}, function () { root.refreshState() })
+                    onClicked: root.control("/reject")
                     Rectangle {
                         anchors.fill: parent
                         radius: height / 2
@@ -230,18 +293,23 @@ MainView {
                 columns: 3
                 columnSpacing: units.gu(1)
                 rowSpacing: units.gu(1)
-                visible: !parent.parent.ringing
+                visible: !!root.call && root.call.state === "active"
                 Repeater {
                     model: ["1","2","3","4","5","6","7","8","9","*","0","#"]
                     AbstractButton {
                         objectName: "rootDtmf" + modelData
                         width: units.gu(8)
                         height: units.gu(5)
-                        onClicked: Api.post("/dtmf", { digit: modelData }, function () {})
+                        id: toneKey
+                        onClicked: {
+                            if (!root.call) return
+                            root.tones.push({callId: root.call.id, digit: modelData})
+                            root.sendNextTone()
+                        }
                         Rectangle {
                             anchors.fill: parent
                             radius: units.gu(1)
-                            color: "#151f27"
+                            color: toneKey.pressed ? "#22768a" : "#151f27"
                             Label {
                                 anchors.centerIn: parent
                                 text: modelData
@@ -259,7 +327,7 @@ MainView {
                     objectName: "rootMuteButton"
                     width: units.gu(12)
                     height: units.gu(6)
-                    onClicked: Api.post("/mute", { value: !root.callMuted }, function () { root.refreshState() })
+                    onClicked: root.control("/mute", !root.callMuted)
                     Rectangle {
                         anchors.fill: parent
                         radius: height / 2
@@ -275,7 +343,7 @@ MainView {
                     objectName: "rootHangupButton"
                     width: units.gu(12)
                     height: units.gu(6)
-                    onClicked: Api.post("/hangup", {}, function () { root.refreshState() })
+                    onClicked: root.control("/hangup")
                     Rectangle {
                         anchors.fill: parent
                         radius: height / 2
@@ -334,7 +402,7 @@ MainView {
                 root.bootError = "启动超时：无法连接本地服务"
             }
             Api.probeOnce(function (ok) {
-                if (!ok) return
+                if (!ok || root.statePending) return
                 root.refreshState(function (stateOk) {
                     if (!root.booted && stateOk) {
                         root.booted = true
@@ -357,7 +425,7 @@ MainView {
         interval: 800
         repeat: true
         running: false
-        onTriggered: root.refreshState()
+        onTriggered: if (!root.statePending) root.refreshState()
     }
 
     Timer {

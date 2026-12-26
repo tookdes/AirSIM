@@ -1,13 +1,13 @@
 # AirSIM on Ubuntu Touch (16.04, armhf)
 
-Local VoWLAN client. The iOS SwiftUI app cannot run here (no Swift toolchain,
+Local VoWLAN client (click 0.1.4). The iOS SwiftUI app cannot run here (no Swift toolchain,
 no CallKit/PushKit). This port keeps the Android Standalone APK unchanged and
 speaks the existing pairing, HMAC control, and 8 kHz PCM protocols.
 
 ```
 qmlscene (QML / UITK 1.3)
     拨号 / 最近 / 短信 / 通讯录 / 通话中 / 配对 / 设置
-            │  HTTP JSON  127.0.0.1:48340–48355
+            │  HTTP JSON  127.0.0.1:48340–48355 (or an ephemeral fallback)
             ▼
 airsim-ut (Rust --no-ui)
     pairing   X25519 / AES-GCM / 六位码
@@ -17,7 +17,14 @@ airsim-ut (Rust --no-ui)
 ```
 
 `bin/airsim-ut` starts a `--no-ui` child, then `exec`s `qmlscene` so Unity's
-splash tracks the Mir surface. PCM never crosses the localhost JSON bridge.
+splash tracks the Mir surface. The backend returns a private session-file path
+through the child pipe after it binds. QML reads the actual loopback port and
+one-run bearer together via a local file URL; it never scans other listeners.
+The file is created with mode `0600` under the app data directory and removed
+on UI readiness or after 45 seconds. An abrupt kill before cleanup can leave an
+inert file; the next launch generates a different credential. The bearer is not
+in qmlscene arguments or logs. Headless `--no-ui` runs without the UI handoff
+can still use `AIRSIM_API_TOKEN`. PCM never crosses the localhost JSON bridge.
 
 ## Package layout
 
@@ -36,6 +43,10 @@ splash tracks the Mir surface. PCM never crosses the localhost JSON bridge.
 ut/build.sh
 ut/install.sh
 ```
+
+The build checks the staged executable for little-endian ARM ELF32 and the
+hard-float ABI before creating the click. Older packages are retained; install
+and verify select the exact armhf version in `ut/manifest.json`.
 
 Headless smoke:
 
@@ -66,8 +77,41 @@ is locked is not equivalent to iPhone CallKit.
 
 Protocol notes for Android 0.9.12: incoming calls use wire state `incoming`
 (not `ringing`). New Standalone gateways may advertise `canonical_call_ids`
-and `call_scoped_pcm_version=2`; older phones keep the V1 handshake. Pairing
-saves a verified receipt even if the LAN gateway is still starting.
+and `call_scoped_pcm_version=2`; gateways with a verified identity but without
+those capabilities keep the V1 handshake. Only locally placed or answered calls
+open audio. A 2xx response is insufficient: dial, answer, reject, hangup and
+DTMF require `dialing`, `answered`, `rejected`, `hung_up` and `sent` respectively
+to be boolean true. An AVF `deduplicated` dial does not grant ownership.
+Recovery is bounded and requires the same V2 call identity. A
+verified pairing without ports is offline; if no previous route to this same
+phone is available, reopen the Android pairing window and pair manually once
+its gateway is ready. No Bonjour port guessing is performed.
+
+## Host regression checks
+
+```sh
+cargo test --release --locked --workspace --offline
+cargo build --release --locked --offline -p ut
+node ut/test-bridge.mjs
+```
+
+With the locked dependencies cached, these run without an Android phone. The
+Node 18+ test runs `api.js` with an XHR adapter against a real loopback socket
+and a mock backend. It checks the 0600 handoff, removal on UI readiness,
+authorization, dial, stale call IDs, answer, DTMF, mute and SMS. It does not
+render the Ubuntu UI or test PulseAudio. Non-Linux builds reject live audio;
+mock mode uses in-memory fixtures only. On Linux every audio run has its own
+socket and cancellation flags. Hanging up shuts down the socket without waiting
+for a suspended PulseAudio worker, and a late worker cannot resume a new call.
+
+Inbox delivery IDs are acknowledged in batches only after durable storage or
+an explicit deletion. This matters for AVF, where an ACK can delete SIM/ME
+messages. A damaged store is not replaced with an empty one. Call history and
+message identities are scoped to the paired agent.
+
+Before relying on a new build, test the actual armhf click, Ubuntu Components,
+contacts permission, microphone and two-way audio on the phone. Verify a real
+incoming call, hold/resume, hangup, reconnect, and persistence across restarts.
 
 ## Out of scope (this release)
 

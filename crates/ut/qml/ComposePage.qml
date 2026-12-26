@@ -46,11 +46,12 @@ Page {
             width: parent.width
             height: units.gu(5)
             onClicked: {
-                Api.post("/compose", { number: numberField.text, body: bodyField.text }, function () {
-                    Api.post("/sms/send", {}, function (status, data) {
-                        if (status === 200) page.appRoot.showTab("messages")
-                        page.appRoot.refreshState()
-                    })
+                var number = numberField.text
+                var body = bodyField.text
+                page.appRoot.send(number, body, function () {
+                    if (page && page.appRoot && page.appRoot.isCurrent(page)
+                            && numberField.text === number && bodyField.text === body)
+                        page.appRoot.showTab("messages")
                 })
             }
             Rectangle {

@@ -28,13 +28,9 @@ Page {
     Rectangle { anchors.fill: parent; color: "#0d1318" }
 
     function sendReply() {
-        Api.post("/compose", {
-            number: page.appRoot.conversationSender,
-            body: bodyField.text
-        }, function () {
-            Api.post("/sms/send", {}, function () {
-                page.appRoot.refreshState()
-            })
+        var sent = bodyField.text
+        page.appRoot.send(page.appRoot.conversationSender, sent, function () {
+            if (bodyField && bodyField.text === sent) bodyField.text = ""
         })
     }
 
@@ -66,6 +62,7 @@ Page {
                     anchors.fill: parent
                     wrapMode: Text.Wrap
                     color: "#edf2f5"
+                    textFormat: Text.PlainText
                     text: modelData.content
                 }
             }

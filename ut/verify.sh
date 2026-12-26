@@ -20,7 +20,9 @@ echo "   wrote env-audit.log"
 echo "== 2. clean rebuild =="
 ( cd "$REPO_ROOT" && ut/build.sh ) > "$SCRATCH/build.log" 2>&1 || {
     echo "   BUILD FAILED:"; tail -40 "$SCRATCH/build.log"; exit 1; }
-CLICK=$(ls "$REPO_ROOT"/ut/dist/*.click | head -1)
+VERSION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$REPO_ROOT/ut/manifest.json")
+CLICK="$REPO_ROOT/ut/dist/com.tooktang.airsim_${VERSION}_armhf.click"
+[ -s "$CLICK" ] || { echo 'missing expected click' >&2; exit 1; }
 {
     click info "$CLICK"
     python3 - "$CLICK" <<'EOF'
@@ -71,26 +73,7 @@ run_smoke() {
 run_smoke "$SCRATCH/launch-run1.log"
 run_smoke "$SCRATCH/launch-run2.log"
 
-echo "== 5. persistence =="
-rm -rf "$DATA"
-mkdir -p "$DATA"
-"$BIN" --data-dir "$DATA" --mock-server --no-ui --port 48350 > "$SCRATCH/persist-server.log" 2>&1 &
-PID=$!
-sleep 1
-python3 - "$DATA" <<'PY'
-import json, os, urllib.request, sys
-token = os.environ["AIRSIM_API_TOKEN"]
-req = urllib.request.Request("http://127.0.0.1:48350/state", headers={
-    "Host": "127.0.0.1:48350",
-    "Authorization": "Bearer " + token,
-})
-with urllib.request.urlopen(req, timeout=5) as resp:
-    state = json.load(resp)
-assert state.get("paired") or state.get("mock"), state
-print("PERSISTENCE OK mock=%s paired=%s sms=%s" % (
-    state.get("mock"), state.get("paired"), len(state.get("sms") or [])))
-PY
-kill "$PID" 2>/dev/null || true
-wait "$PID" 2>/dev/null || true
+echo "== 5. mock isolation (store persistence is tested by the Release crate tests) =="
+[ ! -e "$DATA/store.json" ] || { echo 'mock wrote a persistent store' >&2; exit 1; }
 
 echo "verify OK"

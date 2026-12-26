@@ -4,6 +4,9 @@
 //! to mono and downsampled to 160 samples / 20 ms. Playback upsamples the
 //! 8 kHz network frames back to 48 kHz stereo.
 
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
+
+#[cfg(target_os = "linux")]
 mod pulse_ctl;
 
 use libc::{c_int, c_void};
@@ -13,7 +16,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 const PA_STREAM_PLAYBACK: i32 = 1;
@@ -61,8 +64,12 @@ extern "C" {
     ) -> *mut c_void;
     fn pa_simple_free(s: *mut c_void);
     fn pa_simple_read(s: *mut c_void, data: *mut c_void, bytes: usize, error: *mut c_int) -> c_int;
-    fn pa_simple_write(s: *mut c_void, data: *const c_void, bytes: usize, error: *mut c_int)
-        -> c_int;
+    fn pa_simple_write(
+        s: *mut c_void,
+        data: *const c_void,
+        bytes: usize,
+        error: *mut c_int,
+    ) -> c_int;
     fn pa_strerror(error: c_int) -> *const libc::c_char;
 }
 
@@ -111,7 +118,7 @@ fn pa_error(error: c_int) -> String {
 /// Average 6 consecutive 48 kHz samples into one 8 kHz sample.
 pub fn downsample_48k_stereo_to_8k_mono(stereo: &[i16]) -> [i16; PCM_SAMPLES] {
     let mut out = [0i16; PCM_SAMPLES];
-    for i in 0..PCM_SAMPLES {
+    for (i, sample) in out.iter_mut().enumerate() {
         let mut acc = 0i32;
         for j in 0..6 {
             let idx = (i * 6 + j) * 2;
@@ -119,7 +126,7 @@ pub fn downsample_48k_stereo_to_8k_mono(stereo: &[i16]) -> [i16; PCM_SAMPLES] {
             let right = i32::from(*stereo.get(idx + 1).unwrap_or(&0));
             acc += (left + right) / 2;
         }
-        out[i] = (acc / 6) as i16;
+        *sample = (acc / 6) as i16;
     }
     out
 }
@@ -140,8 +147,10 @@ pub fn upsample_8k_mono_to_48k_stereo(mono: &[i16]) -> Vec<i16> {
 
 pub fn pcm_peak(frame: &[u8]) -> i32 {
     frame
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs() as i32)
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| i16::from_le_bytes(c).unsigned_abs() as i32)
         .max()
         .unwrap_or(0)
 }
@@ -183,7 +192,8 @@ impl JitterBuffer {
             self.last = frame;
             frame
         } else {
-            fade(&self.last)
+            self.last = fade(&self.last);
+            self.last
         }
     }
 }
@@ -198,7 +208,17 @@ fn fade(frame: &[u8; PCM_BYTES]) -> [u8; PCM_BYTES] {
     out
 }
 
+// pa_simple_read/write can block while the device is suspended. Stopping a
+// call must not join those workers with the call state lock held. Each run
+// owns its socket and flags; a retired capture can never rejoin a new call.
+#[derive(Default)]
 pub struct CallAudio {
+    session: Mutex<AudioSession>,
+}
+
+#[derive(Default)]
+struct AudioSession {
+    socket: Option<TcpStream>,
     running: Arc<AtomicBool>,
     muted: Arc<AtomicBool>,
     capture_ok: Arc<AtomicBool>,
@@ -206,102 +226,129 @@ pub struct CallAudio {
     last_error: Arc<Mutex<String>>,
     uplink_bytes: Arc<AtomicU64>,
     downlink_bytes: Arc<AtomicU64>,
-    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl AudioSession {
+    fn cancel(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+        if let Some(socket) = self.socket.take() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+        self.capture_ok.store(false, Ordering::SeqCst);
+        self.playback_ok.store(false, Ordering::SeqCst);
+    }
 }
 
 impl CallAudio {
     pub fn new() -> Self {
-        Self {
-            running: Arc::new(AtomicBool::new(false)),
-            muted: Arc::new(AtomicBool::new(false)),
-            capture_ok: Arc::new(AtomicBool::new(false)),
-            playback_ok: Arc::new(AtomicBool::new(false)),
-            last_error: Arc::new(Mutex::new(String::new())),
-            uplink_bytes: Arc::new(AtomicU64::new(0)),
-            downlink_bytes: Arc::new(AtomicU64::new(0)),
-            threads: Mutex::new(Vec::new()),
-        }
+        Self::default()
     }
 
     pub fn capture_ok(&self) -> bool {
-        self.capture_ok.load(Ordering::SeqCst)
+        let run = self.session.lock().unwrap();
+        run.running.load(Ordering::SeqCst) && run.capture_ok.load(Ordering::SeqCst)
     }
 
     pub fn playback_ok(&self) -> bool {
-        self.playback_ok.load(Ordering::SeqCst)
+        let run = self.session.lock().unwrap();
+        run.running.load(Ordering::SeqCst) && run.playback_ok.load(Ordering::SeqCst)
     }
 
     pub fn last_error(&self) -> String {
-        self.last_error.lock().unwrap().clone()
+        self.session
+            .lock()
+            .unwrap()
+            .last_error
+            .lock()
+            .unwrap()
+            .clone()
     }
 
     pub fn stats(&self) -> (u64, u64) {
+        let run = self.session.lock().unwrap();
         (
-            self.uplink_bytes.load(Ordering::Relaxed),
-            self.downlink_bytes.load(Ordering::Relaxed),
+            run.uplink_bytes.load(Ordering::Relaxed),
+            run.downlink_bytes.load(Ordering::Relaxed),
         )
     }
 
     pub fn set_muted(&self, muted: bool) {
-        self.muted.store(muted, Ordering::SeqCst);
+        self.session
+            .lock()
+            .unwrap()
+            .muted
+            .store(muted, Ordering::SeqCst);
     }
 
-    pub fn start(&self, stream: TcpStream) -> Result<(), String> {
-        self.stop();
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(40)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-        self.running.store(true, Ordering::SeqCst);
-        self.capture_ok.store(false, Ordering::SeqCst);
-        self.playback_ok.store(false, Ordering::SeqCst);
-        *self.last_error.lock().unwrap() = String::new();
-        self.uplink_bytes.store(0, Ordering::Relaxed);
-        self.downlink_bytes.store(0, Ordering::Relaxed);
+    pub fn running(&self) -> bool {
+        self.session.lock().unwrap().running.load(Ordering::SeqCst)
+    }
 
+    #[cfg(not(target_os = "linux"))]
+    pub fn start(&self, _stream: TcpStream) -> Result<(), String> {
+        Err("通话音频需要 Linux PulseAudio".into())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn start(&self, stream: TcpStream) -> Result<(), String> {
+        let _ = stream.set_nodelay(true);
+        stream
+            .set_read_timeout(Some(Duration::from_millis(40)))
+            .map_err(|e| e.to_string())?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .map_err(|e| e.to_string())?;
         let read_half = stream
             .try_clone()
             .map_err(|e| format!("clone pcm socket: {e}"))?;
+        let mut run = self.session.lock().unwrap();
+        run.cancel();
+        *run = AudioSession {
+            socket: Some(stream.try_clone().map_err(|e| e.to_string())?),
+            muted: Arc::new(AtomicBool::new(run.muted.load(Ordering::SeqCst))),
+            ..Default::default()
+        };
+        run.running.store(true, Ordering::SeqCst);
         let write_half = stream;
 
         let jitter = Arc::new(Mutex::new(JitterBuffer::new()));
-        let running = Arc::clone(&self.running);
-        let last_error = Arc::clone(&self.last_error);
-        let downlink_bytes = Arc::clone(&self.downlink_bytes);
-        let playback_ok = Arc::clone(&self.playback_ok);
+        let running = Arc::clone(&run.running);
+        let last_error = Arc::clone(&run.last_error);
+        let downlink_bytes = Arc::clone(&run.downlink_bytes);
+        let playback_ok = Arc::clone(&run.playback_ok);
         let jitter_play = Arc::clone(&jitter);
-        let play = thread::spawn(move || {
-            playback_loop(running, read_half, jitter_play, playback_ok, downlink_bytes, last_error)
+        thread::spawn(move || {
+            playback_loop(
+                running,
+                read_half,
+                jitter_play,
+                playback_ok,
+                downlink_bytes,
+                last_error,
+            )
         });
 
-        let running = Arc::clone(&self.running);
-        let muted = Arc::clone(&self.muted);
-        let capture_ok = Arc::clone(&self.capture_ok);
-        let last_error = Arc::clone(&self.last_error);
-        let uplink_bytes = Arc::clone(&self.uplink_bytes);
-        let capture = thread::spawn(move || {
-            capture_loop(running, muted, write_half, capture_ok, uplink_bytes, last_error)
+        let running = Arc::clone(&run.running);
+        let muted = Arc::clone(&run.muted);
+        let capture_ok = Arc::clone(&run.capture_ok);
+        let last_error = Arc::clone(&run.last_error);
+        let uplink_bytes = Arc::clone(&run.uplink_bytes);
+        thread::spawn(move || {
+            capture_loop(
+                running,
+                muted,
+                write_half,
+                capture_ok,
+                uplink_bytes,
+                last_error,
+            )
         });
 
-        let mut threads = self.threads.lock().unwrap();
-        threads.push(play);
-        threads.push(capture);
         Ok(())
     }
 
     pub fn stop(&self) {
-        self.running.store(false, Ordering::SeqCst);
-        let mut threads = self.threads.lock().unwrap();
-        for handle in threads.drain(..) {
-            let _ = handle.join();
-        }
-        self.capture_ok.store(false, Ordering::SeqCst);
-        self.playback_ok.store(false, Ordering::SeqCst);
-    }
-}
-
-impl Default for CallAudio {
-    fn default() -> Self {
-        Self::new()
+        self.session.lock().unwrap().cancel();
     }
 }
 
@@ -350,6 +397,9 @@ fn capture_loop(
                 thread::sleep(Duration::from_millis(300));
                 continue;
             }
+            if !running.load(Ordering::SeqCst) {
+                break;
+            }
             eprintln!("[audio] mic open 48000/2 -> 8000/1");
             capture_ok.store(true, Ordering::SeqCst);
         }
@@ -373,6 +423,9 @@ fn capture_loop(
             continue;
         }
 
+        if !running.load(Ordering::SeqCst) {
+            break;
+        }
         let mono = if muted.load(Ordering::SeqCst) {
             [0i16; PCM_SAMPLES]
         } else {
@@ -391,9 +444,11 @@ fn capture_loop(
     if !pa.is_null() {
         unsafe { pa_simple_free(pa) };
     }
+    running.store(false, Ordering::SeqCst);
     capture_ok.store(false, Ordering::SeqCst);
 }
 
+#[cfg(target_os = "linux")]
 fn playback_loop(
     running: Arc<AtomicBool>,
     mut socket: TcpStream,
@@ -424,9 +479,11 @@ fn playback_loop(
         let msg = format!("playback open failed: {}", pa_error(error));
         eprintln!("[audio] {msg}");
         *last_error.lock().unwrap() = msg;
-        while running.load(Ordering::SeqCst) {
-            thread::sleep(Duration::from_millis(200));
-        }
+        running.store(false, Ordering::SeqCst);
+        return;
+    }
+    if !running.load(Ordering::SeqCst) {
+        unsafe { pa_simple_free(pa) };
         return;
     }
     eprintln!("[audio] playback open 8000/1 -> 48000/2");
@@ -439,10 +496,12 @@ fn playback_loop(
     let reader = thread::spawn(move || {
         let mut acc = Vec::new();
         let mut tmp = [0u8; 640];
+        let mut last_data = Instant::now();
         while reader_running.load(Ordering::SeqCst) {
             match socket.read(&mut tmp) {
                 Ok(0) => break,
                 Ok(n) => {
+                    last_data = Instant::now();
                     acc.extend_from_slice(&tmp[..n]);
                     while acc.len() >= PCM_BYTES {
                         let mut frame = [0u8; PCM_BYTES];
@@ -459,19 +518,24 @@ fn playback_loop(
                     if e.kind() == std::io::ErrorKind::WouldBlock
                         || e.kind() == std::io::ErrorKind::TimedOut =>
                 {
+                    if last_data.elapsed() >= Duration::from_secs(5) {
+                        break;
+                    }
                     continue;
                 }
                 Err(_) => break,
             }
         }
+        reader_running.store(false, Ordering::SeqCst);
     });
 
-    let started = Instant::now();
     while running.load(Ordering::SeqCst) {
         let frame = jitter.lock().unwrap().pop();
         let samples: Vec<i16> = frame
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i16::from_le_bytes(c))
             .collect();
         let stereo = upsample_8k_mono_to_48k_stereo(&samples);
         let mut err = 0;
@@ -490,8 +554,8 @@ fn playback_loop(
             break;
         }
         // Hardware clock drives playout; do not add a second software tick.
-        let _ = started;
     }
+    running.store(false, Ordering::SeqCst);
     unsafe { pa_simple_free(pa) };
     playback_ok.store(false, Ordering::SeqCst);
     let _ = reader.join();
@@ -500,6 +564,31 @@ fn playback_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_closes_old_socket_without_reviving_its_workers() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let audio = CallAudio::new();
+        let old = {
+            let mut run = audio.session.lock().unwrap();
+            run.socket = Some(listener.accept().unwrap().0);
+            run.running.store(true, Ordering::SeqCst);
+            Arc::clone(&run.running)
+        };
+        audio.stop();
+        assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
+        *audio.session.lock().unwrap() = AudioSession::default();
+        audio
+            .session
+            .lock()
+            .unwrap()
+            .running
+            .store(true, Ordering::SeqCst);
+        assert!(!old.load(Ordering::SeqCst));
+        assert!(audio.running());
+    }
 
     #[test]
     fn resample_round_shape() {
