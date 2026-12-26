@@ -21,6 +21,14 @@ static uint16_t ASPort(NSString *s) {
 
 @implementation ASVoWLANRoute
 
++ (BOOL)permitsPlainHost:(NSString *)host {
+    struct in_addr addr;
+    if (!host.length || inet_pton(AF_INET, host.UTF8String, &addr) != 1) return NO;
+    uint32_t h = ntohl(addr.s_addr);
+    return (h >> 24) == 10 || (h >> 20) == 0xac1 || (h >> 16) == 0xc0a8 ||
+        (h >> 22) == 0x191 || (h >> 16) == 0xa9fe;
+}
+
 + (NSArray *)endpointsFromTXT:(NSDictionary *)txt {
     if (![ASTxt(txt, @"v") isEqualToString:@"1"]) return @[];
     NSMutableArray *result = [NSMutableArray array];
@@ -29,15 +37,7 @@ static uint16_t ASPort(NSString *s) {
         ep.host = ASTxt(txt, [prefix stringByAppendingString:@"host"]);
         ep.controlPort = ASPort(ASTxt(txt, [prefix stringByAppendingString:@"control_port"]));
         ep.pcmPort = ASPort(ASTxt(txt, [prefix stringByAppendingString:@"pcm_port"]));
-        struct in_addr addr;
-        if (!ep.controlPort || !ep.pcmPort || ep.host.length == 0 ||
-            inet_pton(AF_INET, ep.host.UTF8String, &addr) != 1) {
-            continue;
-        }
-        uint32_t h = ntohl(addr.s_addr);
-        BOOL privateNet = (h >> 24) == 10 || (h >> 20) == 0xac1 || (h >> 16) == 0xc0a8
-            || (h >> 22) == 0x191 || (h >> 16) == 0xa9fe;
-        if (!privateNet) continue;
+        if (ep.controlPort < 1024 || ep.pcmPort < 1024 || ![self permitsPlainHost:ep.host]) continue;
         BOOL found = NO;
         for (ASVoWLANEndpoint *prior in result) {
             if ([prior isEqualToEndpoint:ep]) found = YES;
@@ -54,6 +54,7 @@ static uint16_t ASPort(NSString *s) {
         endpoint.pcmPort == 0 || credential.secret.length < 32) {
         return nil;
     }
+    if (!endpoint.usesTLS && ![self permitsPlainHost:endpoint.host]) return nil;
     ASVoWLANRoute *route = [[self alloc] init];
     route.agentID = agentID;
     route.endpoint = endpoint;
@@ -61,29 +62,23 @@ static uint16_t ASPort(NSString *s) {
     NSString *nonce = nil;
     ASHTTPResponse *response = [route request:@"GET" path:@"/v1/health" payload:nil timeout:5 nonce:&nonce error:nil];
     NSDictionary *json = response.body.length ? [NSJSONSerialization JSONObjectWithData:response.body options:0 error:nil] : nil;
-    if (response.statusCode != 200 || ![json isKindOfClass:[NSDictionary class]] || ![json[@"ok"] boolValue]) {
+    if (response.statusCode != 200 || !ASPositiveReceipt(json, @"ok")) {
         return nil;
     }
     NSString *reported = [json[@"agent_id"] isKindOfClass:[NSString class]] ? json[@"agent_id"] : nil;
-    if (reported.length > 0 && ![reported isEqualToString:agentID]) return nil;
-    BOOL modern = [json[@"call_scoped_pcm_version"] integerValue] == 2 || [json[@"canonical_call_ids"] boolValue];
+    if (![agentID isEqual:reported]) return nil;
     NSString *proof = [json[@"identity_proof"] isKindOfClass:[NSString class]] ? json[@"identity_proof"] : nil;
-    if (proof.length > 0) {
-        if (![ASVoWLANAuth verifyHealthProof:proof nonce:nonce agentID:agentID credential:credential]) return nil;
-    } else if (modern) {
-        return nil;
-    }
-    if (modern && reported.length == 0) return nil;
+    if (![ASVoWLANAuth verifyHealthProof:proof nonce:nonce agentID:agentID credential:credential]) return nil;
     route.health = json;
     return route;
 }
 
 - (BOOL)scopedPCM {
-    return [_health[@"call_scoped_pcm_version"] integerValue] == 2;
+    return [_health[@"call_scoped_pcm_version"] isEqual:@2];
 }
 
 - (BOOL)ownedDial {
-    return [_health[@"canonical_call_ids"] boolValue];
+    return ASJSONTrue(_health[@"canonical_call_ids"]);
 }
 
 - (BOOL)matchesRoute:(ASVoWLANRoute *)other {

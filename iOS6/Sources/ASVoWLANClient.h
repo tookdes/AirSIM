@@ -23,7 +23,7 @@
 - (void)stop;
 - (void)probeNow;
 
-- (void)dialNumber:(NSString *)number simAccount:(NSString *)simAccount completion:(void (^)(NSError *error))completion;
+- (void)dialNumber:(NSString *)number localID:(NSString *)localID simAccount:(NSString *)simAccount completion:(void (^)(NSError *error))completion;
 - (void)answerCall:(NSString *)callID completion:(void (^)(NSError *error))completion;
 - (void)rejectCall:(NSString *)callID completion:(void (^)(NSError *error))completion;
 - (void)hangupCall:(NSString *)callID completion:(void (^)(NSError *error))completion;

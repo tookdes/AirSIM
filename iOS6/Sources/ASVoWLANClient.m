@@ -26,9 +26,16 @@ static dispatch_queue_t ASNetworkQueue(void) {
     BOOL _started;
     BOOL _online;
     BOOL _dialing;
-    BOOL _cancelDial;
+    BOOL _answeredHere;
+    BOOL _answering;
+    BOOL _ending;
+    NSString *_pendingNumber;
+    NSString *_localDialID;
+    void (^_cancelCompletion)(NSError *);
+    NSUInteger _callEpoch;
     BOOL _awaitingDial;
     BOOL _smsBusy;
+    BOOL _probeAfterCall;
     NSUInteger _probeEpoch;
     NSUInteger _pollEpoch;
     uint64_t _revision;
@@ -71,7 +78,7 @@ static dispatch_queue_t ASNetworkQueue(void) {
 - (BOOL)isPCMConnected { return _pcm.connected; }
 
 - (BOOL)pinned {
-    return _dialing || _backendID.length > 0;
+    return _dialing || _awaitingDial || _backendID.length > 0;
 }
 
 - (void)start {
@@ -93,7 +100,7 @@ static dispatch_queue_t ASNetworkQueue(void) {
         return;
     }
     _started = NO;
-    _online = NO;
+    if (_online) [self publishOnline:NO];
     _dialing = NO;
     _awaitingDial = NO;
     _probeEpoch++;
@@ -127,6 +134,11 @@ static dispatch_queue_t ASNetworkQueue(void) {
     (void)moreComing;
     if (_browser != browser) return;
     [_services removeObject:service];
+    NSDictionary *txt = service.TXTRecordData ? [NSNetService dictionaryFromTXTRecordData:service.TXTRecordData] : nil;
+    if ([txt[@"agent_id"] isKindOfClass:[NSData class]]) {
+        NSString *aid = [[NSString alloc] initWithData:txt[@"agent_id"] encoding:NSUTF8StringEncoding];
+        if (aid.length) [_bonjourEndpoints removeObjectForKey:aid];
+    }
 }
 
 - (void)netServiceDidResolveAddress:(NSNetService *)sender {
@@ -134,14 +146,17 @@ static dispatch_queue_t ASNetworkQueue(void) {
     NSDictionary *txt = [NSNetService dictionaryFromTXTRecordData:sender.TXTRecordData];
     if (![txt[@"agent_id"] isKindOfClass:[NSData class]]) return;
     NSString *agent = [[NSString alloc] initWithData:txt[@"agent_id"] encoding:NSUTF8StringEncoding];
-    if (agent.length == 0) return;
+    if (agent.length == 0 || agent.length > 128) return;
+    BOOL paired = [[ASLocalHistoryStore sharedStore] deviceForAgentID:agent] != nil;
+    if (!paired && _bonjourEndpoints.count >= 32) return;
     NSArray *routes = [ASVoWLANRoute endpointsFromTXT:txt];
     if (routes.count == 0) return;
     _bonjourEndpoints[agent] = routes;
-    [self probeNow];
+    if (paired) [self probeNow];
 }
 
 - (void)publishOnline:(BOOL)online {
+    if (_route) [[ASLocalHistoryStore sharedStore] deviceForAgentID:_route.agentID].vowlanOnline = online;
     _online = online;
     if ([self.delegate respondsToSelector:@selector(vowlanClient:didUpdateOnline:agentID:)]) {
         [self.delegate vowlanClient:self didUpdateOnline:online agentID:_route.agentID];
@@ -165,7 +180,8 @@ static dispatch_queue_t ASNetworkQueue(void) {
     }
     if (!_started) return;
     ASLocalHistoryStore *store = [ASLocalHistoryStore sharedStore];
-    if (_route && ![store deviceForAgentID:_route.agentID]) {
+    ASVoWLANCredential *current = _route ? [ASVoWLANAuth loadCredentialForAgentID:_route.agentID] : nil;
+    if (_route && (![store deviceForAgentID:_route.agentID] || ![current.secret isEqual:_route.credential.secret])) {
         _dialing = NO;
         _awaitingDial = NO;
         [self releaseCall];
@@ -176,18 +192,18 @@ static dispatch_queue_t ASNetworkQueue(void) {
             [self.delegate vowlanClient:self didReceiveCallStatus:nil history:@[]];
         }
     }
-    if (self.pinned) return;
+    if (self.pinned) {
+        if (store.selectedAgentID.length && ![store.selectedAgentID isEqual:_route.agentID]) _probeAfterCall = YES;
+        return;
+    }
+    _probeAfterCall = NO;
 
     NSUInteger epoch = ++_probeEpoch;
     NSDictionary *discovery = [_bonjourEndpoints copy];
     NSMutableArray *devices = [NSMutableArray array];
     NSString *preferred = store.selectedAgentID;
     for (ASPairedDevice *device in store.pairedDevices) {
-        if (preferred.length > 0 && [device.agentID isEqualToString:preferred]) {
-            [devices insertObject:device atIndex:0];
-        } else {
-            [devices addObject:device];
-        }
+        if (!preferred.length || [device.agentID isEqualToString:preferred]) [devices addObject:device];
     }
     if (preferred.length > 0 && _route && ![_route.agentID isEqualToString:preferred]) {
         _pollEpoch++;
@@ -216,7 +232,7 @@ static dispatch_queue_t ASNetworkQueue(void) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (epoch != self->_probeEpoch || self.pinned || !self->_started) return;
             ASPairedDevice *live = ownerID ? [store deviceForAgentID:ownerID] : nil;
-            if (!result || !live) {
+            if (!result || !live || ![[ASVoWLANAuth loadCredentialForAgentID:ownerID].secret isEqual:result.credential.secret]) {
                 self->_pollEpoch++;
                 [self publishOnline:NO];
                 self->_route = nil;
@@ -233,6 +249,7 @@ static dispatch_queue_t ASNetworkQueue(void) {
             [store upsertPairedDevice:live];
             BOOL same = self->_online && [result matchesRoute:self->_route];
             if (!same) {
+                if (![result.agentID isEqual:self->_route.agentID]) self->_blockedID = nil;
                 self->_route = result;
                 self->_smsRevision = 0;
                 [self restartEvents];
@@ -251,7 +268,7 @@ static dispatch_queue_t ASNetworkQueue(void) {
 - (void)poll:(NSUInteger)epoch failures:(NSUInteger)failures {
     if (!_started || !_route || _pollEpoch != epoch) return;
     ASVoWLANRoute *route = _route;
-    NSString *path = [NSString stringWithFormat:@"/api/events?after=%llu&timeout_ms=15000", _revision];
+    NSString *path = [NSString stringWithFormat:@"/api/events?after=%llu&timeout_ms=%d", _revision, _awaitingDial ? 1000 : 15000];
     dispatch_async(ASNetworkQueue(), ^{
         NSDictionary *json = ASJSONObject([route request:@"GET" path:path payload:nil timeout:21 nonce:nil error:nil]);
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -259,7 +276,12 @@ static dispatch_queue_t ASNetworkQueue(void) {
             if (![json isKindOfClass:[NSDictionary class]] || ![json[@"revision"] isKindOfClass:[NSNumber class]]) {
                 if (failures >= 3) {
                     [self publishOnline:NO];
-                    if (!self.pinned) [self probeNow];
+                    if (!self->_answeredHere && !self->_answering && !self->_ending) self->_backendID = nil;
+                    [self releaseCall];
+                    if ([self.delegate respondsToSelector:@selector(vowlanClient:didReceiveCallStatus:history:)]) {
+                        [self.delegate vowlanClient:self didReceiveCallStatus:nil history:@[]];
+                    }
+                    [self probeNow];
                     return;
                 }
                 int64_t delay = (1 << failures) * (int64_t)NSEC_PER_SEC;
@@ -287,10 +309,11 @@ static dispatch_queue_t ASNetworkQueue(void) {
 - (void)consumeSnapshot:(NSDictionary *)snapshot {
     if (![snapshot isKindOfClass:[NSDictionary class]] || _dialing) return;
     id raw = snapshot[@"active"];
+    if (!raw) return;
     ASCallRecord *call = nil;
     if ([raw isKindOfClass:[NSDictionary class]]) {
         if (![raw[@"id"] isKindOfClass:[NSString class]] || [raw[@"id"] length] == 0 ||
-            ![raw[@"state"] isKindOfClass:[NSString class]]) {
+            ![raw[@"state"] isKindOfClass:[NSString class]] || [raw[@"state"] length] == 0) {
             return;
         }
         call = [ASCallRecord fromJSON:raw];
@@ -310,12 +333,32 @@ static dispatch_queue_t ASNetworkQueue(void) {
         }
     }
 
-    if (_backendID.length > 0 && call &&
-        (![_backendID isEqualToString:call.callID] ||
-         (_androidID.length > 0 && call.androidID.length > 0 && ![_androidID isEqualToString:call.androidID]))) {
-        return;
+    BOOL ended = NO;
+    for (ASCallRecord *record in history) {
+        if (record.isTerminal && [_backendID isEqual:record.callID]) ended = YES;
+    }
+    if (_backendID.length && (ended || (call && (![_backendID isEqual:call.callID] ||
+        (_androidID.length && ![_androidID isEqual:call.androidID]))))) {
+        [self releaseCall];
+        if ([self.delegate respondsToSelector:@selector(vowlanClient:didReceiveCallStatus:history:)]) {
+            [self.delegate vowlanClient:self didReceiveCallStatus:nil history:history];
+        }
     }
     if (call && [_blockedID isEqualToString:call.callID]) call = nil;
+    if (_awaitingDial && !call) {
+        if (history.count && [self.delegate respondsToSelector:@selector(vowlanClient:didReceiveCallStatus:history:)]) {
+            // Keep the optimistic dial visible while waiting for Telecom.
+            [[ASLocalHistoryStore sharedStore] mergeCallRecords:history];
+        }
+        return;
+    }
+    if (_awaitingDial && !_backendID.length && call &&
+        (![@"outgoing" isEqual:call.direction] || ![_pendingNumber isEqual:call.number])) {
+        [self releaseCall];
+        if ([self.delegate respondsToSelector:@selector(vowlanClient:didReceiveCallStatus:history:)]) {
+            [self.delegate vowlanClient:self didReceiveCallStatus:nil history:history];
+        }
+    }
 
     if (!call || call.isTerminal) {
         BOOL ours = _backendID.length == 0 || !call || [_backendID isEqualToString:call.callID];
@@ -329,29 +372,45 @@ static dispatch_queue_t ASNetworkQueue(void) {
         return;
     }
 
-    BOOL ringing = [call.state isEqualToString:@"incoming"] ||
-        [call.state isEqualToString:@"dialing"] ||
-        [call.state isEqualToString:@"alerting"];
-    if (!ringing && _backendID.length == 0 && !_awaitingDial) return;
-
+    BOOL ringing = [call.state isEqual:@"incoming"] && [call.direction isEqual:@"incoming"];
+    if (!ringing && !_answeredHere && !_answering) {
+        // Another phone answered, or this was dialled on Android itself.
+        [self releaseCall];
+        if ([self.delegate respondsToSelector:@selector(vowlanClient:didReceiveCallStatus:history:)]) {
+            [self.delegate vowlanClient:self didReceiveCallStatus:nil history:history];
+        }
+        return;
+    }
+    if (_answering && !ringing) return;
+    if (_answeredHere && ringing) return;
+    if (!_backendID.length) _probeEpoch++;
     _backendID = call.callID;
     _androidID = call.androidID;
     _awaitingDial = NO;
     _blockedID = nil;
+    if (_cancelCompletion) {
+        void (^done)(NSError *) = _cancelCompletion;
+        _cancelCompletion = nil;
+        [self hangupCall:call.callID completion:done];
+        return;
+    }
+    if ([call.state isEqual:@"held"]) [self stopPCMAudio];
     if ([self.delegate respondsToSelector:@selector(vowlanClient:didReceiveCallStatus:history:)]) {
         [self.delegate vowlanClient:self didReceiveCallStatus:call history:history];
     }
 }
 
-- (void)dialNumber:(NSString *)number simAccount:(NSString *)sim completion:(void (^)(NSError *error))completion {
-    if (!_online || self.pinned) {
+- (void)dialNumber:(NSString *)number localID:(NSString *)localID simAccount:(NSString *)sim completion:(void (^)(NSError *error))completion {
+    if (!_online || self.pinned || !localID.length) {
         if (completion) completion(ASVoWLANError(@"网关离线或已有通话"));
         return;
     }
     ASVoWLANRoute *route = _route;
     _dialing = YES;
-    _cancelDial = NO;
+    _pendingNumber = [number copy];
+    _localDialID = [localID copy];
     _awaitingDial = YES;
+    NSUInteger dialEpoch = ++_callEpoch;
     NSUInteger epoch = ++_pollEpoch;
     _probeEpoch++;
     NSMutableDictionary *body = [@{ @"number": number ?: @"" } mutableCopy];
@@ -362,6 +421,7 @@ static dispatch_queue_t ASNetworkQueue(void) {
         NSString *nonce = nil;
         NSDictionary *receipt = ASJSONObject([route request:@"POST" path:@"/api/calls/dial"
                                                     payload:body timeout:15 nonce:&nonce error:&error]);
+        if (!error && !ASPositiveReceipt(receipt, @"dialing")) error = ASVoWLANError(@"未收到有效拨号回执，请在安卓端检查");
         if (!error && route.ownedDial &&
             ![ASVoWLANAuth verifyDialReceipt:receipt nonce:nonce operationID:body[@"operation_id"] credential:route.credential]) {
             error = ASVoWLANError(@"无法确认拨号归属，请在安卓端检查，勿重复拨号");
@@ -372,14 +432,26 @@ static dispatch_queue_t ASNetworkQueue(void) {
                 return;
             }
             self->_dialing = NO;
-            if (error) self->_awaitingDial = NO;
+            if (error) [self releaseCall];
+            else self->_answeredHere = YES;
             if (!error && route.ownedDial) {
                 self->_backendID = receipt[@"backend_id"];
                 self->_androidID = receipt[@"android_id"];
                 self->_blockedID = nil;
-                if (self->_cancelDial) [self hangupCall:self->_backendID completion:nil];
-            } else if (!error && self->_cancelDial) {
-                self->_cancelDial = YES;
+                self->_awaitingDial = NO;
+                if (self->_cancelCompletion) {
+                    void (^done)(NSError *) = self->_cancelCompletion;
+                    self->_cancelCompletion = nil;
+                    [self hangupCall:self->_backendID completion:done];
+                }
+            } else if (!error) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                    if (dialEpoch != self->_callEpoch || !self->_awaitingDial) return;
+                    [self releaseCall];
+                    if ([self.delegate respondsToSelector:@selector(vowlanClient:didReceiveCallStatus:history:)]) {
+                        [self.delegate vowlanClient:self didReceiveCallStatus:nil history:@[]];
+                    }
+                });
             }
             if (completion) completion(error);
             [self restartEvents];
@@ -388,12 +460,12 @@ static dispatch_queue_t ASNetworkQueue(void) {
 }
 
 - (void)control:(NSString *)action call:(NSString *)callID digit:(NSString *)digit completion:(void (^)(NSError *error))completion {
-    if (_dialing && ([action isEqualToString:@"hangup"] || [action isEqualToString:@"reject"])) {
-        _cancelDial = YES;
-        if (completion) completion(nil);
+    if ((_dialing || _awaitingDial) && [action isEqual:@"hangup"] && [_localDialID isEqual:callID]) {
+        if (!_cancelCompletion) _cancelCompletion = completion ?: ^(NSError *e) { (void)e; };
+        else if (completion) completion(ASVoWLANError(@"正在等待原拨号回执"));
         return;
     }
-    if ([callID hasPrefix:@"out-"] && _backendID.length > 0) callID = _backendID;
+    if ([_localDialID isEqual:callID] && _backendID.length > 0) callID = _backendID;
     if (!_route || _backendID.length == 0 || ![_backendID isEqualToString:callID]) {
         if (completion) completion(ASVoWLANError(@"通话身份已过期或尚未确认"));
         return;
@@ -402,12 +474,46 @@ static dispatch_queue_t ASNetworkQueue(void) {
     NSString *path = [@"/api/calls/" stringByAppendingString:action];
     NSDictionary *body = digit ? @{ @"call_id": callID, @"digit": digit } : @{ @"call_id": callID };
     BOOL ends = [action isEqualToString:@"hangup"] || [action isEqualToString:@"reject"];
-    if (ends) [self releaseCall];
+    BOOL answer = [action isEqual:@"answer"];
+    if (_ending || _answering || (answer && _answeredHere) || (digit && !_answeredHere)) {
+        if (completion) completion(ASVoWLANError(@"通话状态正在更新"));
+        return;
+    }
+    _ending = ends;
+    _answering = answer;
+    NSUInteger callEpoch = _callEpoch;
     dispatch_async(digit ? _digits : ASNetworkQueue(), ^{
         NSError *error = nil;
-        ASHTTPResponse *response = [route request:@"POST" path:path payload:body timeout:8 nonce:nil error:&error];
-        if (!response && !error) error = ASVoWLANError(@"通话指令未确认");
-        dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(error); });
+        __block BOOL live = NO;
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            live = self->_route == route && callEpoch == self->_callEpoch && [self->_backendID isEqual:callID] && (!digit || !self->_ending);
+        });
+        if (!live) {
+            dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(ASVoWLANError(@"原通话已结束")); });
+            return;
+        }
+        NSDictionary *response = ASJSONObject([route request:@"POST" path:path payload:body timeout:8 nonce:nil error:&error]);
+        NSString *key = @{@"answer":@"answered", @"reject":@"rejected", @"hangup":@"hung_up", @"dtmf":@"sent"}[action];
+        if (!error && !ASPositiveReceipt(response, key)) {
+            error = ASVoWLANError(@"安卓端未确认通话指令，请检查通话状态");
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self->_route != route || callEpoch != self->_callEpoch || ![self->_backendID isEqual:callID]) {
+                if (completion) completion(ASVoWLANError(@"原通话已结束"));
+                return;
+            }
+            if (ends) self->_ending = NO;
+            if (answer) self->_answering = NO;
+            if (!error && ends) {
+                [self releaseCall];
+                if ([self.delegate respondsToSelector:@selector(vowlanClient:didReceiveCallStatus:history:)]) {
+                    [self.delegate vowlanClient:self didReceiveCallStatus:nil history:@[]];
+                }
+            }
+            if (!error && answer) self->_answeredHere = YES;
+            if (answer || ends) [self restartEvents];
+            if (completion) completion(error);
+        });
     });
 }
 
@@ -446,7 +552,7 @@ static dispatch_queue_t ASNetworkQueue(void) {
         NSError *error = nil;
         NSArray *items = ASJSONObject([route request:@"GET" path:@"/api/sms" payload:nil timeout:8 nonce:nil error:&error]);
         NSMutableArray *messages = [NSMutableArray array];
-        NSMutableArray *ids = [NSMutableArray array];
+        NSArray *ids = nil;
         if (![items isKindOfClass:[NSArray class]]) {
             error = error ?: ASVoWLANError(@"短信响应无效");
         } else {
@@ -455,21 +561,32 @@ static dispatch_queue_t ASNetworkQueue(void) {
                 if (!message || message.content.length == 0) continue;
                 message.sourceAgentID = route.agentID;
                 [messages addObject:message];
-                if (message.deliveryID.length > 0) [ids addObject:message.deliveryID];
             }
         }
         NSArray *added = nil;
         ASLocalHistoryStore *store = [ASLocalHistoryStore sharedStore];
-        if (!error && [store deviceForAgentID:route.agentID]) {
-            added = [store commitInbox:messages];
-            if (ids.count > 0) {
-                NSError *ackError = nil;
-                [route request:@"POST" path:@"/api/sms/ack" payload:@{ @"ids": ids } timeout:5 nonce:nil error:&ackError];
-                if (ackError) error = ackError;
+        if (!error && [store deviceForAgentID:route.agentID] && [[ASVoWLANAuth loadCredentialForAgentID:route.agentID].secret isEqual:route.credential.secret]) {
+            added = [store commitInbox:messages acknowledgedIDs:&ids];
+            if (!added) error = ASVoWLANError(@"保存短信失败，未确认收件");
+            for (NSUInteger i = 0; i < ids.count && !error; i += 64) {
+                if (![[ASVoWLANAuth loadCredentialForAgentID:route.agentID].secret isEqual:route.credential.secret]) {
+                    error = ASVoWLANError(@"配对信息已变更，未确认收件");
+                    break;
+                }
+                NSArray *batch = [ids subarrayWithRange:NSMakeRange(i, MIN(64U, ids.count - i))];
+                NSDictionary *ack = ASJSONObject([route request:@"POST" path:@"/api/sms/ack" payload:@{ @"ids":batch } timeout:5 nonce:nil error:&error]);
+                if (!error && !ASSMSAckReceipt(ack)) {
+                    error = ASVoWLANError(@"未收到有效的短信确认回执");
+                }
             }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_smsBusy = NO;
+            if (self->_route != route) {
+                if (completion) completion(nil, ASVoWLANError(@"原连接已结束"));
+                if (self->_route) [self fetchSMSWithCompletion:nil];
+                return;
+            }
             if (added.count > 0 && [self.delegate respondsToSelector:@selector(vowlanClient:didReceiveSMSMessages:)]) {
                 [self.delegate vowlanClient:self didReceiveSMSMessages:added];
             }
@@ -488,7 +605,7 @@ static dispatch_queue_t ASNetworkQueue(void) {
     dispatch_async(ASNetworkQueue(), ^{
         NSError *error = nil;
         NSDictionary *reply = ASJSONObject([route request:@"POST" path:@"/api/sms/send" payload:body timeout:45 nonce:nil error:&error]);
-        if (!error && (![reply isKindOfClass:[NSDictionary class]] || ![reply[@"sent"] boolValue])) {
+        if (!error && !ASPositiveReceipt(reply, @"sent")) {
             error = ASVoWLANError(@"安卓端未确认已发送");
         }
         dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(error); });
@@ -496,10 +613,9 @@ static dispatch_queue_t ASNetworkQueue(void) {
 }
 
 - (void)startPCMForCall:(ASCallRecord *)call {
-    if (!call || !_route) return;
+    if (!call || !_route || _ending || !_answeredHere || ![call.state isEqual:@"active"] || ![_backendID isEqual:call.callID]) return;
     if (call.sourceAgentID.length == 0) call.sourceAgentID = _route.agentID;
-    if (_pcm && (!_pcm.finished || _route.scopedPCM)) return;
-    _pcm = nil;
+    if (_pcm) return; // The session owns its bounded reconnect budget.
     if (_route.scopedPCM) {
         if (![_backendID isEqualToString:call.callID]) return;
         if (_androidID.length > 0 && call.androidID.length > 0 && ![_androidID isEqualToString:call.androidID]) return;
@@ -516,10 +632,21 @@ static dispatch_queue_t ASNetworkQueue(void) {
 }
 
 - (void)releaseCall {
+    _callEpoch++;
+    _awaitingDial = _answeredHere = _answering = _ending = NO;
+    _pendingNumber = nil;
+    _localDialID = nil;
+    void (^cancel)(NSError *) = _cancelCompletion;
+    _cancelCompletion = nil;
+    if (cancel) cancel(ASVoWLANError(@"原拨号未确认，请在安卓端检查"));
     [self stopPCMAudio];
     if (_backendID.length > 0) _blockedID = _backendID;
     _backendID = nil;
     _androidID = nil;
+    if (_started && _route && _probeAfterCall) {
+        _probeAfterCall = NO;
+        dispatch_async(dispatch_get_main_queue(), ^{ [self probeNow]; });
+    }
 }
 
 @end

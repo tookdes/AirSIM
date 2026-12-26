@@ -1,6 +1,7 @@
 #import "ASTLSTransport.h"
 #import "ASCrypto.h"
 #import <Security/Security.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <sys/socket.h>
 #import <sys/types.h>
 #import <sys/select.h>
@@ -64,6 +65,7 @@ static mbedtls_x509_crt *ASSharedCAChain(void) {
     mbedtls_ssl_config _conf;
     BOOL _sslInitialized;
 }
+- (void)interrupt;
 @end
 
 static int as_bio_send(void *ctx, const unsigned char *buf, size_t len) {
@@ -170,6 +172,12 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
             lastErr = errno;
             continue;
         }
+        if (sock >= FD_SETSIZE) {
+            close(sock);
+            sock = -1;
+            lastErr = EMFILE;
+            continue;
+        }
         int one = 1;
         setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
         setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -254,6 +262,7 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
             if (error) *error = ASMakeError(-3, @"缺少 TLS 信任证书");
             return NO;
         }
+        mbedtls_ssl_conf_min_version(&_conf, MBEDTLS_SSL_MAJOR_VERSION_3, MBEDTLS_SSL_MINOR_VERSION_3);
         mbedtls_ssl_conf_rng(&_conf, as_tls_rng, NULL);
         mbedtls_ssl_conf_read_timeout(&_conf, (uint32_t)((timeout > 0 ? timeout : 10.0) * 1000.0));
 
@@ -263,10 +272,17 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
             if (error) *error = ASMakeError(ret, @"TLS 上下文创建失败");
             return NO;
         }
-        mbedtls_ssl_set_hostname(&_ssl, [host UTF8String]);
+        ret = mbedtls_ssl_set_hostname(&_ssl, [host UTF8String]);
+        if (ret != 0) {
+            [self close];
+            if (error) *error = ASMakeError(ret, @"TLS 主机名设置失败");
+            return NO;
+        }
         mbedtls_ssl_set_bio(&_ssl, &_fd, as_bio_send, as_bio_recv, as_bio_recv_timeout);
 
+        NSTimeInterval deadline = [NSProcessInfo processInfo].systemUptime + (timeout > 0 ? timeout : 10.0);
         while ((ret = mbedtls_ssl_handshake(&_ssl)) != 0) {
+            if ([NSProcessInfo processInfo].systemUptime >= deadline) ret = MBEDTLS_ERR_SSL_TIMEOUT;
             if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
                 char errBuf[128];
                 mbedtls_strerror(ret, errBuf, sizeof(errBuf));
@@ -284,10 +300,7 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
 - (NSInteger)writeBytes:(const void *)bytes length:(NSUInteger)length error:(NSError **)error {
     if (!self.isConnected || length == 0) return 0;
     if (_usesTLS) {
-        int ret = 0;
-        do {
-            ret = mbedtls_ssl_write(&_ssl, (const unsigned char *)bytes, length);
-        } while (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE);
+        int ret = mbedtls_ssl_write(&_ssl, (const unsigned char *)bytes, length);
         if (ret < 0) {
             if (error) *error = ASMakeError(ret, @"TLS 写入失败");
             return -1;
@@ -317,7 +330,11 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
 
 - (NSInteger)waitForInput:(NSTimeInterval)timeout {
     if (!self.isConnected || _fd >= FD_SETSIZE || timeout < 0) return -1;
-    if (_usesTLS && mbedtls_ssl_check_pending(&_ssl)) return 1;
+    if (_usesTLS) {
+        @synchronized (self) {
+            if (mbedtls_ssl_check_pending(&_ssl)) return 1;
+        }
+    }
     fd_set readable;
     FD_ZERO(&readable);
     FD_SET(_fd, &readable);
@@ -332,12 +349,9 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
     if (!self.isConnected || maxLength == 0) return -1;
     if (_usesTLS) {
         if (timeout > 0) {
-            mbedtls_ssl_conf_read_timeout(&_conf, (uint32_t)(timeout * 1000.0));
+            mbedtls_ssl_conf_read_timeout(&_conf, MAX(1U, (uint32_t)(timeout * 1000.0)));
         }
-        int ret = 0;
-        do {
-            ret = mbedtls_ssl_read(&_ssl, (unsigned char *)buffer, maxLength);
-        } while (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE);
+        int ret = mbedtls_ssl_read(&_ssl, (unsigned char *)buffer, maxLength);
         if (ret == 0 || ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
         if (ret < 0) {
             if (error) *error = ASMakeError(ret, ret == MBEDTLS_ERR_SSL_TIMEOUT ? @"TLS 读取超时" : @"TLS 读取失败");
@@ -369,6 +383,11 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
         }
         return ret;
     }
+}
+
+- (void)interrupt {
+    // Wake up a blocked reader without freeing its TLS context underneath it.
+    if (_fd >= 0) shutdown(_fd, SHUT_RDWR);
 }
 
 - (void)close {
@@ -406,7 +425,11 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
         return nil;
     }
     BOOL useTLS = [[url.scheme lowercaseString] isEqualToString:@"https"];
-    uint16_t port = url.port ? (uint16_t)[url.port unsignedIntValue] : (useTLS ? 443 : 80);
+    if (!useTLS || url.user || url.password || url.fragment || (url.port && (url.port.integerValue < 1 || url.port.integerValue > 65535))) {
+        if (error) *error = ASMakeError(-2, @"云中继需要有效的 HTTPS 地址");
+        return nil;
+    }
+    uint16_t port = url.port ? (uint16_t)[url.port unsignedIntValue] : 443;
     NSString *path = url.path.length > 0 ? url.path : @"/";
     if (url.query.length > 0) {
         path = [NSString stringWithFormat:@"%@?%@", path, url.query];
@@ -423,6 +446,12 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
                           body:(NSData *)body
                        timeout:(NSTimeInterval)timeout
                          error:(NSError **)error {
+    NSCharacterSet *invalid = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    if (!host.length || [host rangeOfCharacterFromSet:invalid].location != NSNotFound ||
+        !path.length || [path rangeOfCharacterFromSet:invalid].location != NSNotFound) {
+        if (error) *error = ASMakeError(-2, @"HTTP 地址无效");
+        return nil;
+    }
     ASTLSStream *stream = [[ASTLSStream alloc] init];
     if (![stream connectToHost:host port:port useTLS:useTLS timeout:timeout error:error]) {
         return nil;
@@ -460,29 +489,33 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
 
     NSMutableData *received = [NSMutableData data];
     uint8_t buf[4096];
+    NSTimeInterval deadline = [NSProcessInfo processInfo].systemUptime + (timeout > 0 ? timeout : 10);
+    NSError *failure = nil;
     while (YES) {
-        NSError *readErr = nil;
-        NSInteger n = [stream readBytes:buf maxLength:sizeof(buf) timeout:timeout error:&readErr];
-        if (n > 0) {
-            [received appendBytes:buf length:(NSUInteger)n];
-            if (received.length > 8 * 1024 * 1024) break;
-        } else if (n == 0) {
+        NSTimeInterval left = deadline - [NSProcessInfo processInfo].systemUptime;
+        if (left <= 0) { failure = ASMakeError(-3, @"HTTP 响应超时"); break; }
+        NSInteger n = [stream readBytes:buf maxLength:sizeof(buf) timeout:left error:&failure];
+        if (n <= 0) {
+            if (n < 0 && !failure) failure = ASMakeError(-3, @"读取 HTTP 响应失败");
             break;
-        } else {
-            if (received.length == 0) {
-                if (error) *error = readErr ?: ASMakeError(-3, @"读取 HTTP 响应失败");
-                [stream close];
-                return nil;
-            }
-            break;
+        }
+        [received appendBytes:buf length:(NSUInteger)n];
+        if (received.length > 8 * 1024 * 1024) {
+            [stream close];
+            if (error) *error = ASMakeError(-3, @"HTTP 响应过大");
+            return nil;
         }
     }
     [stream close];
+    return [self parseResponse:received readError:failure error:error];
+}
+
++ (ASHTTPResponse *)parseResponse:(NSData *)received readError:(NSError *)failure error:(NSError **)error {
 
     NSData *sep = [@"\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding];
     NSRange sepRange = [received rangeOfData:sep options:0 range:NSMakeRange(0, received.length)];
-    if (sepRange.location == NSNotFound) {
-        if (error) *error = ASMakeError(-4, @"无效的 HTTP 响应头");
+    if (sepRange.location == NSNotFound || sepRange.location > 65536) {
+        if (error) *error = failure ?: ASMakeError(-4, @"无效的 HTTP 响应头");
         return nil;
     }
 
@@ -496,6 +529,11 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
     NSArray *statusParts = [lines[0] componentsSeparatedByString:@" "];
     NSInteger statusCode = statusParts.count >= 2 ? [statusParts[1] integerValue] : 0;
 
+    if (statusCode < 100 || statusCode > 599 || ![statusParts[1] isEqual:@(statusCode).stringValue] ||
+        !([statusParts[0] isEqual:@"HTTP/1.1"] || [statusParts[0] isEqual:@"HTTP/1.0"])) {
+        if (error) *error = ASMakeError(-4, @"无效的 HTTP 状态");
+        return nil;
+    }
     NSMutableDictionary *respHeaders = [NSMutableDictionary dictionary];
     BOOL isChunked = NO;
     for (NSUInteger i = 1; i < lines.count; i++) {
@@ -504,10 +542,12 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
             NSString *k = [[lines[i] substringToIndex:colon.location] lowercaseString];
             NSString *v = [[lines[i] substringFromIndex:colon.location + 1]
                            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-            respHeaders[k] = v;
-            if ([k isEqualToString:@"transfer-encoding"] && [[v lowercaseString] rangeOfString:@"chunked"].location != NSNotFound) {
-                isChunked = YES;
+            if (([k isEqual:@"content-length"] || [k isEqual:@"transfer-encoding"]) && respHeaders[k]) {
+                if (error) *error = ASMakeError(-4, @"HTTP 长度标头重复");
+                return nil;
             }
+            respHeaders[k] = v;
+            if ([k isEqual:@"transfer-encoding"]) isChunked = [[v lowercaseString] isEqual:@"chunked"];
         }
     }
 
@@ -515,6 +555,12 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
     NSData *rawBody = [received subdataWithRange:NSMakeRange(bodyStart, received.length - bodyStart)];
     NSData *finalBody = isChunked ? [self decodeChunkedBody:rawBody] : rawBody;
 
+    NSString *length = respHeaders[@"content-length"];
+    if (!finalBody || (respHeaders[@"transfer-encoding"] && (!isChunked || length)) ||
+        (length && ![length isEqual:@(rawBody.length).stringValue]) || (!length && !isChunked && failure)) {
+        if (error) *error = failure ?: ASMakeError(-4, @"HTTP 响应不完整或长度无效");
+        return nil;
+    }
     ASHTTPResponse *resp = [[ASHTTPResponse alloc] init];
     resp.statusCode = statusCode;
     resp.headers = respHeaders;
@@ -533,19 +579,32 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
         while (lineEnd + 1 < len && !(bytes[lineEnd] == '\r' && bytes[lineEnd + 1] == '\n')) {
             lineEnd++;
         }
-        if (lineEnd + 1 >= len) break;
-        NSString *sizeStr = [[NSString alloc] initWithBytes:bytes + pos length:lineEnd - pos encoding:NSASCIIStringEncoding];
-        unsigned long chunkSize = strtoul([sizeStr UTF8String], NULL, 16);
-        pos = lineEnd + 2;
-        if (chunkSize == 0) break;
-        if (pos + chunkSize > len) {
-            [out appendBytes:bytes + pos length:len - pos];
-            break;
+        if (lineEnd + 1 >= len || lineEnd - pos > 1024) return nil;
+        NSUInteger chunkSize = 0, digits = 0;
+        while (pos < lineEnd && bytes[pos] != ';') {
+            uint8_t c = bytes[pos++];
+            unsigned d = c >= '0' && c <= '9' ? c - '0' :
+                (c >= 'a' && c <= 'f' ? c - 'a' + 10 : (c >= 'A' && c <= 'F' ? c - 'A' + 10 : 16));
+            if (d >= 16 || chunkSize > (NSUIntegerMax - d) / 16) return nil;
+            chunkSize = chunkSize * 16 + d;
+            digits++;
         }
+        if (!digits) return nil;
+        pos = lineEnd + 2;
+        if (chunkSize == 0) {
+            // Skip optional trailers, requiring a final empty line.
+            while (pos + 1 < len) {
+                if (bytes[pos] == '\r' && bytes[pos + 1] == '\n') return pos + 2 == len ? out : nil;
+                while (pos + 1 < len && !(bytes[pos] == '\r' && bytes[pos + 1] == '\n')) pos++;
+                pos += 2;
+            }
+            return nil;
+        }
+        if (len - pos < 2 || chunkSize > len - pos - 2 || bytes[pos + chunkSize] != '\r' || bytes[pos + chunkSize + 1] != '\n') return nil;
         [out appendBytes:bytes + pos length:chunkSize];
         pos += chunkSize + 2;
     }
-    return out;
+    return nil;
 }
 
 @end
@@ -555,7 +614,6 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
 @interface ASWebSocketClient () {
     ASTLSStream *_stream;
     dispatch_queue_t _readQueue;
-    dispatch_queue_t _writeQueue;
     BOOL _connected;
     BOOL _closed;
 }
@@ -567,7 +625,6 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
     self = [super init];
     if (self) {
         _readQueue = dispatch_queue_create("com.airsim.ios6.ws.read", DISPATCH_QUEUE_SERIAL);
-        _writeQueue = dispatch_queue_create("com.airsim.ios6.ws.write", DISPATCH_QUEUE_SERIAL);
     }
     return self;
 }
@@ -577,11 +634,46 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
 }
 
 - (BOOL)isConnected {
-    return _connected && !_closed && _stream.isConnected;
+    @synchronized (self) { return _connected && !_closed; }
+}
+
++ (BOOL)validUpgrade:(NSString *)header key:(NSString *)key {
+    NSArray *lines = [header componentsSeparatedByString:@"\r\n"];
+    if (!lines.count || ![lines[0] hasPrefix:@"HTTP/1.1 101 "] || ![header hasSuffix:@"\r\n\r\n"]) return NO;
+    NSString *magic = [key stringByAppendingString:@"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"];
+    NSData *input = [magic dataUsingEncoding:NSASCIIStringEncoding];
+    uint8_t digest[CC_SHA1_DIGEST_LENGTH];
+    CC_SHA1(input.bytes, (CC_LONG)input.length, digest);
+    NSString *expected = [ASCrypto base64Encode:[NSData dataWithBytes:digest length:sizeof(digest)]];
+    BOOL websocket = NO, upgrade = NO, accepted = NO;
+    for (NSString *line in lines) {
+        NSRange colon = [line rangeOfString:@":"];
+        if (colon.location == NSNotFound) continue;
+        NSString *name = [[line substringToIndex:colon.location] lowercaseString];
+        NSString *value = [[line substringFromIndex:colon.location + 1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if ([name isEqual:@"upgrade"]) websocket = [value.lowercaseString isEqual:@"websocket"];
+        if ([name isEqual:@"connection"]) {
+            for (NSString *token in [value.lowercaseString componentsSeparatedByString:@","]) {
+                if ([[token stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]] isEqual:@"upgrade"]) upgrade = YES;
+            }
+        }
+        if ([name isEqual:@"sec-websocket-accept"]) {
+            if (accepted || ![value isEqual:expected]) return NO;
+            accepted = YES;
+        }
+    }
+    return websocket && upgrade && accepted;
 }
 
 - (BOOL)connectToURL:(NSString *)urlString timeout:(NSTimeInterval)timeout error:(NSError **)error {
-    [self close];
+    // A socket belongs to exactly one call. Never reuse its TLS context.
+    @synchronized (self) {
+        if (_stream || _closed) {
+            if (error) *error = ASMakeError(-10, @"WebSocket 会话已使用");
+            return NO;
+        }
+        _stream = [[ASTLSStream alloc] init];
+    }
     NSURL *url = [NSURL URLWithString:urlString];
     if (!url || !url.host) {
         if (error) *error = ASMakeError(-10, @"无效的 WebSocket URL");
@@ -589,15 +681,15 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
     }
     NSString *scheme = [url.scheme lowercaseString];
     BOOL useTLS = [scheme isEqualToString:@"wss"] || [scheme isEqualToString:@"https"];
-    uint16_t port = url.port ? (uint16_t)[url.port unsignedIntValue] : (useTLS ? 443 : 80);
-    NSString *path = url.path.length > 0 ? url.path : @"/";
-    if (url.query.length > 0) path = [NSString stringWithFormat:@"%@?%@", path, url.query];
-
-    _stream = [[ASTLSStream alloc] init];
-    if (![_stream connectToHost:url.host port:port useTLS:useTLS timeout:timeout error:error]) {
-        _stream = nil;
+    if (!useTLS || url.user || url.password || url.fragment || (url.port && (url.port.integerValue <= 0 || url.port.integerValue > 65535))) {
+        if (error) *error = ASMakeError(-10, @"无效的安全 WebSocket 地址");
         return NO;
     }
+    uint16_t port = url.port ? (uint16_t)[url.port unsignedIntValue] : 443;
+    NSString *path = url.path.length > 0 ? url.path : @"/";
+    if (url.query.length > 0) path = [NSString stringWithFormat:@"%@?%@", path, url.query];
+    if ([path rangeOfCharacterFromSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].location != NSNotFound ||
+        ![_stream connectToHost:url.host port:port useTLS:useTLS timeout:timeout error:error]) return NO;
 
     NSString *wsKey = [ASCrypto base64Encode:[ASCrypto randomBytes:16]];
     NSString *hostHeader = ((useTLS && port == 443) || (!useTLS && port == 80))
@@ -622,8 +714,10 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
     NSData *sep = [@"\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding];
     uint8_t byte = 0;
     NSRange sepRange = NSMakeRange(NSNotFound, 0);
+    NSTimeInterval deadline = [NSProcessInfo processInfo].systemUptime + (timeout > 0 ? timeout : 10);
     while (resp.length < 8192) {
-        NSInteger n = [_stream readBytes:&byte maxLength:1 timeout:timeout error:error];
+        NSTimeInterval left = deadline - [NSProcessInfo processInfo].systemUptime;
+        NSInteger n = left > 0 ? [_stream readBytes:&byte maxLength:1 timeout:left error:error] : -1;
         if (n <= 0) {
             [self close];
             if (error && !*error) *error = ASMakeError(-11, @"WebSocket 握手连接中断");
@@ -635,14 +729,16 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
     }
 
     NSString *hdr = [[NSString alloc] initWithData:resp encoding:NSUTF8StringEncoding];
-    if ([hdr rangeOfString:@" 101 "].location == NSNotFound) {
+    if (![ASWebSocketClient validUpgrade:hdr key:wsKey]) {
         [self close];
         if (error) *error = ASMakeError(-12, @"WebSocket 升级被拒绝");
         return NO;
     }
 
-    _closed = NO;
-    _connected = YES;
+    @synchronized (self) {
+        if (_closed) return NO;
+        _connected = YES;
+    }
     if ([self.delegate respondsToSelector:@selector(webSocketDidOpen:)]) {
         [self.delegate webSocketDidOpen:self];
     }
@@ -691,12 +787,12 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
         [frame appendData:masked];
     }
 
-    __block BOOL ok = NO;
-    dispatch_sync(_writeQueue, ^{
-        if (self->_connected && !self->_closed && self->_stream) {
-            ok = [self->_stream writeAllData:frame error:nil];
-        }
-    });
+    BOOL ok;
+    @synchronized (_stream) {
+        if (!self.isConnected) return NO;
+        ok = [_stream writeAllData:frame error:nil];
+    }
+    if (!ok) [_stream interrupt];
     return ok;
 }
 
@@ -710,26 +806,39 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
 
 - (BOOL)readExact:(uint8_t *)buf length:(NSUInteger)length {
     NSUInteger got = 0;
-    while (got < length && !_closed && _stream.isConnected) {
-        NSError *err = nil;
-        NSInteger n = [_stream readBytes:buf + got maxLength:length - got timeout:30.0 error:&err];
-        if (n <= 0) return NO;
-        got += (NSUInteger)n;
+    NSTimeInterval deadline = [NSProcessInfo processInfo].systemUptime + 30;
+    while (got < length && self.isConnected) {
+        if ([NSProcessInfo processInfo].systemUptime >= deadline) return NO;
+        // Select on the socket without holding the TLS lock, so downlink
+        // silence cannot starve writes. Only this reader consumes records.
+        NSInteger ready = [_stream waitForInput:0.25];
+        if (ready < 0) return NO;
+        if (!ready) continue;
+        @synchronized (_stream) {
+            NSInteger n = [_stream readBytes:buf + got maxLength:length - got timeout:2 error:nil];
+            if (n <= 0) return NO;
+            got += (NSUInteger)n;
+        }
     }
     return got == length;
 }
 
 - (void)readLoop {
     NSError *closeErr = nil;
-    while (!_closed && _stream.isConnected) {
+    while (self.isConnected) @autoreleasepool {
         uint8_t hdr[2];
         if (![self readExact:hdr length:2]) {
             closeErr = ASMakeError(-13, @"WebSocket 连接已断开");
             break;
         }
         uint8_t opcode = hdr[0] & 0x0F;
-        BOOL masked = (hdr[1] & 0x80) != 0;
+        if ((hdr[0] & 0xf0) != 0x80 || (hdr[1] & 0x80) ||
+            !(opcode == 1 || opcode == 2 || opcode == 8 || opcode == 9 || opcode == 10)) {
+            closeErr = ASMakeError(-14, @"不支持的 WebSocket 帧");
+            break;
+        }
         uint64_t payloadLen = hdr[1] & 0x7F;
+        if (opcode >= 8 && payloadLen > 125) break;
         if (payloadLen == 126) {
             uint8_t ext[2];
             if (![self readExact:ext length:2]) break;
@@ -740,19 +849,11 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
             payloadLen = 0;
             for (int i = 0; i < 8; i++) payloadLen = (payloadLen << 8) | ext[i];
         }
-        uint8_t maskKey[4] = {0};
-        if (masked && ![self readExact:maskKey length:4]) break;
-
         if (payloadLen > 4 * 1024 * 1024) break;
         NSMutableData *payload = [NSMutableData dataWithLength:(NSUInteger)payloadLen];
         if (payloadLen > 0 && ![self readExact:(uint8_t *)payload.mutableBytes length:(NSUInteger)payloadLen]) {
             break;
         }
-        if (masked && payloadLen > 0) {
-            uint8_t *p = (uint8_t *)payload.mutableBytes;
-            for (NSUInteger i = 0; i < payloadLen; i++) p[i] ^= maskKey[i & 3];
-        }
-
         if (opcode == 0x1) {
             NSString *text = [[NSString alloc] initWithData:payload encoding:NSUTF8StringEncoding];
             if (text && [self.delegate respondsToSelector:@selector(webSocket:didReceiveText:)]) {
@@ -770,7 +871,7 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
         }
     }
 
-    BOOL wasClosed = _closed;
+    BOOL wasClosed = !self.isConnected;
     [self close];
     if (!wasClosed && [self.delegate respondsToSelector:@selector(webSocket:didCloseWithError:)]) {
         [self.delegate webSocket:self didCloseWithError:closeErr];
@@ -778,10 +879,12 @@ static int as_bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32
 }
 
 - (void)close {
-    _closed = YES;
-    _connected = NO;
-    [_stream close];
-    _stream = nil;
+    @synchronized (self) {
+        _closed = YES;
+        if (_connected) [_stream interrupt];
+        _connected = NO;
+    }
+    // The last reader/writer releases the stream and frees mbedTLS in dealloc.
 }
 
 @end

@@ -13,7 +13,10 @@ KeypadTest_CFLAGS = -fobjc-arc -fblocks -Wno-deprecated-declarations -I../Source
 KeypadTest_LDFLAGS = -Wl,-U,_objc_msgSend_stret -Wl,-U,___floatundidf
 KeypadTest_USE_MODULES = 0
 
-CompatTest_FILES = CompatProtocol.m \
+CompatTest_FILES = CompatProtocol.m OfflineRegression.m \
+	../Sources/ASPrivateFile.m \
+	../Sources/ASLocalHistoryStore.m \
+	../Sources/ASVoWLANClient.m \
 	../Sources/ASCrypto.m \
 	../Sources/ASVoWLANAuth.m \
 	../Sources/ASKeychainStore.m \

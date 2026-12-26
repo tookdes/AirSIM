@@ -4,6 +4,11 @@
 #import "ASAppController.h"
 #import "ASVoWLANClient.h"
 
+static void ASShowDeleteWarning(void) {
+    [[[UIAlertView alloc] initWithTitle:@"本机短信记录未完全更新" message:@"请检查存储空间后重新打开短信列表。"
+        delegate:nil cancelButtonTitle:@"确定" otherButtonTitles:nil] show];
+}
+
 #pragma mark - ASSMSListViewController
 
 @interface ASSMSListViewController () <UIAlertViewDelegate> {
@@ -123,7 +128,7 @@
         NSDictionary *t = _threads[(NSUInteger)indexPath.row];
         NSString *sender = t[@"sender"];
         if (sender.length > 0) {
-            [[ASLocalHistoryStore sharedStore] deleteSMSThreadForSender:sender];
+            if (![[ASLocalHistoryStore sharedStore] deleteSMSThreadForSender:sender]) ASShowDeleteWarning();
             [self reloadData];
         }
     }
@@ -177,6 +182,7 @@
 
     _textField = [[UITextField alloc] initWithFrame:CGRectMake(8, 7, w - 82, 30)];
     _textField.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    _textField.contentVerticalAlignment = UIControlContentVerticalAlignmentCenter;
     _textField.borderStyle = UITextBorderStyleRoundedRect;
     _textField.placeholder = @"输入短信内容…";
     _textField.returnKeyType = UIReturnKeySend;
@@ -251,8 +257,14 @@
     return YES;
 }
 
+- (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
+    if (scrollView == _tableView) [_textField resignFirstResponder];
+}
+
 - (void)onSend {
-    NSString *text = [_textField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!_sendButton.enabled) return;
+    NSString *draft = [_textField.text copy];
+    NSString *text = [draft stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (text.length == 0) return;
     _sendButton.enabled = NO;
     [[ASAppController sharedController] sendSMSTo:_sender message:text simAccount:nil completion:^(NSError *error) {
@@ -265,7 +277,7 @@
                                                otherButtonTitles:nil];
             [av show];
         } else {
-            _textField.text = @"";
+            if ([_textField.text isEqual:draft]) _textField.text = @"";
             [self reloadMessages];
         }
     }];
@@ -350,7 +362,7 @@
     (void)tableView;
     if (editingStyle == UITableViewCellEditingStyleDelete) {
         ASSMSMessage *m = _messages[(NSUInteger)indexPath.row];
-        [[ASLocalHistoryStore sharedStore] deleteSMSMessage:m];
+        if (![[ASLocalHistoryStore sharedStore] deleteSMSMessage:m]) ASShowDeleteWarning();
         [self reloadMessages];
     }
 }

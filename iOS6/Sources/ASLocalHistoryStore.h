@@ -14,8 +14,8 @@
 // Paired devices
 - (NSArray *)pairedDevices;
 - (ASPairedDevice *)deviceForAgentID:(NSString *)agentID;
-- (void)upsertPairedDevice:(ASPairedDevice *)device;
-- (void)removePairedDevice:(NSString *)agentID;
+- (BOOL)upsertPairedDevice:(ASPairedDevice *)device;
+- (BOOL)removePairedDevice:(NSString *)agentID;
 
 // SMS messages
 - (NSArray *)allSMSMessages;
@@ -23,9 +23,10 @@
 - (NSArray *)messagesForSender:(NSString *)sender;
 - (void)mergeIncomingSMSMessages:(NSArray *)messages;
 - (NSArray *)commitInbox:(NSArray *)messages;
-- (void)appendOutgoingSMSTo:(NSString *)recipient content:(NSString *)content agentID:(NSString *)agentID simSlot:(NSString *)simSlot;
-- (void)deleteSMSMessage:(ASSMSMessage *)message;
-- (void)deleteSMSThreadForSender:(NSString *)sender;
+- (NSArray *)commitInbox:(NSArray *)messages acknowledgedIDs:(NSArray **)ids;
+- (BOOL)appendOutgoingSMSTo:(NSString *)recipient content:(NSString *)content agentID:(NSString *)agentID simSlot:(NSString *)simSlot;
+- (BOOL)deleteSMSMessage:(ASSMSMessage *)message;
+- (BOOL)deleteSMSThreadForSender:(NSString *)sender;
 
 // Call records
 - (NSArray *)callHistory;

@@ -35,15 +35,15 @@ static NSString *const kASVoWLANService = @"com.airsim.ios6.vowlan";
     if (!raw) return nil;
     NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
     if ([dict isKindOfClass:[NSDictionary class]]) {
-        NSData *sec = [ASCrypto base64URLDecode:dict[@"secret"]];
+        NSData *sec = [dict[@"secret"] isKindOfClass:[NSString class]] ? [ASCrypto base64URLDecode:dict[@"secret"]] : nil;
         if (sec.length >= 32) {
             ASVoWLANCredential *c = [[ASVoWLANCredential alloc] init];
             c.secret = sec;
-            c.clockOffset = [dict[@"clockOffset"] doubleValue];
+            c.clockOffset = [dict[@"clockOffset"] isKindOfClass:[NSNumber class]] ? [dict[@"clockOffset"] doubleValue] : 0;
             return c;
         }
     }
-    if (raw.length >= 32) {
+    if (raw.length == 32) {
         ASVoWLANCredential *c = [[ASVoWLANCredential alloc] init];
         c.secret = raw;
         return c;

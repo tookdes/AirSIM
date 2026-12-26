@@ -87,6 +87,11 @@ typedef NS_ENUM(uint8_t, ASVoBLEAudioDirection) {
 + (ASVoBLEControlEnvelope *)decodeControlEnvelope:(NSData *)data
                                        controlKey:(NSData *)controlKey;
 
+// Authenticate with the exact session, call and generation carried by this packet.
++ (ASVoBLEControlEnvelope *)decodeControlEnvelope:(NSData *)data
+                                       pairingKey:(NSData *)pairingKey
+                                        sessionID:(NSString *)sessionID;
+
 // G.711 u-law Audio Codec
 + (NSData *)encodePCMS16LEToULaw:(NSData *)pcm16LE;
 + (NSData *)decodeULawToPCMS16LE:(NSData *)ulawData;

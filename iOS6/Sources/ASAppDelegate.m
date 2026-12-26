@@ -67,7 +67,7 @@
 }
 
 - (void)applicationWillEnterForeground:(UIApplication *)application {
-    (void)application;
+    [application clearKeepAliveTimeout];
     [[ASAppController sharedController] refreshNow];
 }
 
@@ -75,11 +75,11 @@
     ASCallRecord *call = [ASAppController sharedController].activeCall;
     if (call && !_inCallVC) {
         _inCallVC = [[ASInCallViewController alloc] init];
-        [_tabController presentViewController:_inCallVC animated:YES completion:nil];
+        [_tabController presentViewController:_inCallVC animated:NO completion:nil];
     } else if (!call && _inCallVC) {
         ASInCallViewController *vc = _inCallVC;
         _inCallVC = nil;
-        [vc dismissViewControllerAnimated:YES completion:nil];
+        [vc dismissViewControllerAnimated:NO completion:nil];
     } else if (call && _inCallVC) {
         [_inCallVC refreshUI];
     }

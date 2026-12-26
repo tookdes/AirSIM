@@ -17,8 +17,11 @@ typedef struct {
 @interface ASAudioEngine () {
 @public
     AudioUnit _voiceUnit;
-    BOOL _running;
-    BOOL _muted;
+    volatile int32_t _running;
+    volatile int32_t _muted;
+    volatile int32_t _captureEpoch;
+    uint8_t _partialByte;
+    BOOL _hasPartialByte;
     BOOL _speakerEnabled;
     ASAudioUplinkBlock _uplinkHandler;
     ASPCMRingBuffer _downlinkRing;
@@ -38,20 +41,11 @@ static void ASRingReset(ASPCMRingBuffer *r) {
 
 static void ASRingWrite(ASPCMRingBuffer *r, const uint8_t *data, int32_t len) {
     if (len <= 0) return;
-    // If overflow, drop oldest frames to keep latency low
-    if (len >= AS_RING_CAPACITY) {
-        data += (len - AS_RING_CAPACITY);
-        len = AS_RING_CAPACITY;
-        r->readPos = 0;
-        r->writePos = 0;
-        r->count = 0;
-    }
-    int32_t freeSpace = AS_RING_CAPACITY - r->count;
-    if (len > freeSpace) {
-        int32_t drop = len - freeSpace;
-        r->readPos = (r->readPos + drop) % AS_RING_CAPACITY;
-        OSAtomicAdd32(-drop, &r->count);
-    }
+    // Only the render callback may advance readPos. Drop whole new samples
+    // on overflow instead of racing the render and corrupting the count.
+    int32_t freeSpace = AS_RING_CAPACITY - OSAtomicAdd32Barrier(0, &r->count);
+    if (len > freeSpace) len = freeSpace;
+    if (len <= 0) return;
     int32_t first = AS_RING_CAPACITY - r->writePos;
     if (first > len) first = len;
     memcpy(r->buffer + r->writePos, data, (size_t)first);
@@ -59,11 +53,11 @@ static void ASRingWrite(ASPCMRingBuffer *r, const uint8_t *data, int32_t len) {
         memcpy(r->buffer, data + first, (size_t)(len - first));
     }
     r->writePos = (r->writePos + len) % AS_RING_CAPACITY;
-    OSAtomicAdd32(len, &r->count);
+    OSAtomicAdd32Barrier(len, &r->count);
 }
 
 static int32_t ASRingRead(ASPCMRingBuffer *r, uint8_t *outBuf, int32_t len) {
-    int32_t avail = r->count;
+    int32_t avail = OSAtomicAdd32Barrier(0, &r->count);
     if (avail <= 0) return 0;
     int32_t toRead = len < avail ? len : avail;
     int32_t first = AS_RING_CAPACITY - r->readPos;
@@ -73,7 +67,7 @@ static int32_t ASRingRead(ASPCMRingBuffer *r, uint8_t *outBuf, int32_t len) {
         memcpy(outBuf + first, r->buffer, (size_t)(toRead - first));
     }
     r->readPos = (r->readPos + toRead) % AS_RING_CAPACITY;
-    OSAtomicAdd32(-toRead, &r->count);
+    OSAtomicAdd32Barrier(-toRead, &r->count);
     return toRead;
 }
 
@@ -121,16 +115,17 @@ static OSStatus ASCaptureCallback(void *inRefCon,
         if (engine->_muted) {
             memset(buf, 0, abl.mBuffers[0].mDataByteSize);
         }
-        NSData *captured = [NSData dataWithBytes:buf length:abl.mBuffers[0].mDataByteSize];
+        int32_t epoch = OSAtomicAdd32Barrier(0, &engine->_captureEpoch);
+        NSData *captured = [[NSData alloc] initWithBytes:buf length:abl.mBuffers[0].mDataByteSize];
         dispatch_async(engine->_uplinkQueue, ^{
-            if (!engine->_running) return;
+            if (!engine->_running || epoch != OSAtomicAdd32Barrier(0, &engine->_captureEpoch)) return;
             [engine->_uplinkAccum appendData:captured];
             while (engine->_uplinkAccum.length >= 320) {
                 NSData *frame = [engine->_uplinkAccum subdataWithRange:NSMakeRange(0, 320)];
                 [engine->_uplinkAccum replaceBytesInRange:NSMakeRange(0, 320) withBytes:NULL length:0];
                 engine->_uplinkBytes += 320;
-                if (engine->_uplinkHandler) {
-                    engine->_uplinkHandler(frame);
+                if (engine->_uplinkHandler && epoch == OSAtomicAdd32Barrier(0, &engine->_captureEpoch)) {
+                    engine->_uplinkHandler(engine->_muted ? [NSMutableData dataWithLength:320] : frame);
                 }
             }
         });
@@ -183,8 +178,8 @@ static OSStatus ASCaptureCallback(void *inRefCon,
 - (BOOL)startWithUplinkHandler:(ASAudioUplinkBlock)uplinkHandler error:(NSError **)error {
     [self stopTone];
     if (_running) {
-        _uplinkHandler = [uplinkHandler copy];
-        return YES;
+        if (error) *error = [NSError errorWithDomain:@"com.airsim.ios6.audio" code:-2 userInfo:@{NSLocalizedDescriptionKey:@"语音通道已占用"}];
+        return NO;
     }
 
     AVAudioSession *session = [AVAudioSession sharedInstance];
@@ -224,8 +219,8 @@ static OSStatus ASCaptureCallback(void *inRefCon,
     }
 
     UInt32 one = 1;
-    AudioUnitSetProperty(_voiceUnit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1, &one, sizeof(one));
-    AudioUnitSetProperty(_voiceUnit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &one, sizeof(one));
+    st = AudioUnitSetProperty(_voiceUnit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1, &one, sizeof(one));
+    if (st == noErr) st = AudioUnitSetProperty(_voiceUnit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &one, sizeof(one));
 
     AudioStreamBasicDescription fmt;
     memset(&fmt, 0, sizeof(fmt));
@@ -239,30 +234,33 @@ static OSStatus ASCaptureCallback(void *inRefCon,
     fmt.mBytesPerPacket = 2;
 
     // Input bus 1 output scope (captured from mic) & output bus 0 input scope (played to speaker)
-    AudioUnitSetProperty(_voiceUnit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &fmt, sizeof(fmt));
-    AudioUnitSetProperty(_voiceUnit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &fmt, sizeof(fmt));
+    if (st == noErr) st = AudioUnitSetProperty(_voiceUnit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &fmt, sizeof(fmt));
+    if (st == noErr) st = AudioUnitSetProperty(_voiceUnit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &fmt, sizeof(fmt));
 
     AURenderCallbackStruct playCB;
     playCB.inputProc = ASPlaybackCallback;
     playCB.inputProcRefCon = (__bridge void *)self;
-    AudioUnitSetProperty(_voiceUnit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &playCB, sizeof(playCB));
+    if (st == noErr) st = AudioUnitSetProperty(_voiceUnit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &playCB, sizeof(playCB));
 
     AURenderCallbackStruct capCB;
     capCB.inputProc = ASCaptureCallback;
     capCB.inputProcRefCon = (__bridge void *)self;
-    AudioUnitSetProperty(_voiceUnit, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 1, &capCB, sizeof(capCB));
+    if (st == noErr) st = AudioUnitSetProperty(_voiceUnit, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 1, &capCB, sizeof(capCB));
 
-    _uplinkHandler = [uplinkHandler copy];
-    _uplinkBytes = 0;
+    OSAtomicIncrement32Barrier(&_captureEpoch);
+    dispatch_async(_uplinkQueue, ^{
+        self->_uplinkHandler = [uplinkHandler copy];
+        self->_uplinkBytes = 0;
+        [self->_uplinkAccum setLength:0];
+    });
+    _hasPartialByte = NO;
     _downlinkBytes = 0;
-    [_uplinkAccum setLength:0];
     ASRingReset(&_downlinkRing);
 
-    st = AudioUnitInitialize(_voiceUnit);
+    if (st == noErr) st = AudioUnitInitialize(_voiceUnit);
     if (st == noErr) st = AudioOutputUnitStart(_voiceUnit);
     if (st != noErr) {
-        AudioComponentInstanceDispose(_voiceUnit);
-        _voiceUnit = NULL;
+        [self stop];
         if (error) *error = [NSError errorWithDomain:NSOSStatusErrorDomain code:st
                                             userInfo:@{NSLocalizedDescriptionKey: @"启动 VoiceProcessingIO 失败"}];
         return NO;
@@ -273,14 +271,29 @@ static OSStatus ASCaptureCallback(void *inRefCon,
 }
 
 - (void)enqueueDownlinkPCM:(NSData *)pcm16LE {
-    if (!_running || pcm16LE.length == 0) return;
-    _downlinkBytes += pcm16LE.length;
-    ASRingWrite(&_downlinkRing, (const uint8_t *)pcm16LE.bytes, (int32_t)pcm16LE.length);
+    @synchronized (self) {
+        if (!_running || pcm16LE.length == 0) return;
+        _downlinkBytes += pcm16LE.length;
+        const uint8_t *bytes = pcm16LE.bytes;
+        NSUInteger length = pcm16LE.length;
+        if (_hasPartialByte) {
+            uint8_t sample[] = {_partialByte, *bytes++};
+            ASRingWrite(&_downlinkRing, sample, 2);
+            length--;
+        }
+        _hasPartialByte = (length & 1) != 0;
+        if (_hasPartialByte) _partialByte = bytes[--length];
+        ASRingWrite(&_downlinkRing, bytes, (int32_t)length);
+    }
 }
 
 - (void)stop {
-    _running = NO;
-    _uplinkHandler = nil;
+    @synchronized (self) { _running = NO; }
+    OSAtomicIncrement32Barrier(&_captureEpoch);
+    dispatch_async(_uplinkQueue, ^{
+        self->_uplinkHandler = nil;
+        [self->_uplinkAccum setLength:0];
+    });
     if (_voiceUnit) {
         AudioOutputUnitStop(_voiceUnit);
         AudioUnitUninitialize(_voiceUnit);

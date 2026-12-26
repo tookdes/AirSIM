@@ -40,12 +40,20 @@
 }
 
 - (void)cancel {
-    self.cancelled = YES;
-    self.connected = NO;
-    if (_ownsAudio) {
-        _ownsAudio = NO;
-        [[ASAudioEngine sharedEngine] stop];
+    @synchronized (_outbound) {
+        self.cancelled = YES;
+        self.connected = NO;
+        [_outbound removeAllObjects];
     }
+    // Start and stop the shared hardware on the same thread as call ownership.
+    void (^stop)(void) = ^{
+        if (self->_ownsAudio) {
+            self->_ownsAudio = NO;
+            [[ASAudioEngine sharedEngine] stop];
+        }
+    };
+    if ([NSThread isMainThread]) stop();
+    else dispatch_sync(dispatch_get_main_queue(), stop);
 }
 
 - (BOOL)open:(ASTLSStream *)stream {
@@ -101,7 +109,10 @@
         NSInteger n = [stream readBytes:buf maxLength:sizeof(buf) timeout:2 error:nil];
         if (n <= 0 || self.cancelled) break;
         lastRead = [NSProcessInfo processInfo].systemUptime;
-        [[ASAudioEngine sharedEngine] enqueueDownlinkPCM:[NSData dataWithBytes:buf length:(NSUInteger)n]];
+        @synchronized (_outbound) {
+            if (self.cancelled) break;
+            [[ASAudioEngine sharedEngine] enqueueDownlinkPCM:[NSData dataWithBytes:buf length:(NSUInteger)n]];
+        }
     }
 }
 
@@ -119,13 +130,16 @@
         BOOL opened = [self open:stream] && !self.cancelled &&
             (deadline == 0 || [NSProcessInfo processInfo].systemUptime < deadline);
         if (opened) {
-            if (!_ownsAudio) {
-                __weak ASCallPCM *weakSession = self;
-                _ownsAudio = [[ASAudioEngine sharedEngine] startWithUplinkHandler:^(NSData *frame) {
-                    [weakSession queueFrame:frame];
-                } error:nil];
-            }
-            self.connected = _ownsAudio;
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                if (self.cancelled) return;
+                if (!self->_ownsAudio) {
+                    __weak ASCallPCM *weakSession = self;
+                    self->_ownsAudio = [[ASAudioEngine sharedEngine] startWithUplinkHandler:^(NSData *frame) {
+                        [weakSession queueFrame:frame];
+                    } error:nil];
+                }
+                self.connected = self->_ownsAudio;
+            });
             if (self.connected) {
                 [self pump:stream];
             } else {

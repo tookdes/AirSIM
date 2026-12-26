@@ -1,4 +1,5 @@
 #import "ASLocalHistoryStore.h"
+#import "ASPrivateFile.h"
 
 static NSString *const kASModeKey           = @"airsim.ios6.connection_mode";
 static NSString *const kASSelectedAgentKey  = @"airsim.ios6.selected_agent_id";
@@ -10,6 +11,7 @@ static NSString *const kASKeepAliveKey      = @"airsim.ios6.voip_keepalive";
     NSMutableArray *_smsMessages;
     NSMutableSet *_deletedSMSKeys;
     NSMutableArray *_callHistory;
+    NSMutableSet *_unreadable;
     dispatch_queue_t _ioQueue;
 }
 @end
@@ -29,9 +31,18 @@ static NSString *const kASKeepAliveKey      = @"airsim.ios6.voip_keepalive";
     self = [super init];
     if (self) {
         _ioQueue = dispatch_queue_create("com.airsim.ios6.store", DISPATCH_QUEUE_SERIAL);
+        _unreadable = [NSMutableSet set];
         _devices = [self loadArchiveNamed:@"paired_devices.dat" defaultClass:[NSMutableArray class]];
         _smsMessages = [self loadArchiveNamed:@"sms_history.dat" defaultClass:[NSMutableArray class]];
         _deletedSMSKeys = [self loadArchiveNamed:@"sms_deleted.dat" defaultClass:[NSMutableSet class]];
+        // Tombstones are committed first. An interruption before history is
+        // compacted must never bring a deliberately deleted message back.
+        if (_deletedSMSKeys.count) {
+            [_smsMessages filterUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(ASSMSMessage *item, NSDictionary *bindings) {
+                (void)bindings;
+                return ![_deletedSMSKeys containsObject:item.uniqueKey];
+            }]];
+        }
         _callHistory = [self loadArchiveNamed:@"call_history.dat" defaultClass:[NSMutableArray class]];
     }
     return self;
@@ -52,18 +63,30 @@ static NSString *const kASKeepAliveKey      = @"airsim.ios6.voip_keepalive";
     } @catch (NSException *ex) {
         obj = nil;
     }
-    if ([obj isKindOfClass:cls]) return obj;
-    if ([obj isKindOfClass:[NSArray class]] && cls == [NSMutableArray class]) return [obj mutableCopy];
-    if ([obj isKindOfClass:[NSSet class]] && cls == [NSMutableSet class]) return [obj mutableCopy];
+    BOOL valid = (cls == [NSMutableArray class] && [obj isKindOfClass:[NSArray class]]) ||
+                 (cls == [NSMutableSet class] && [obj isKindOfClass:[NSSet class]]);
+    if (valid) {
+        Class itemClass = [filename isEqual:@"paired_devices.dat"] ? [ASPairedDevice class] :
+            ([filename isEqual:@"sms_history.dat"] ? [ASSMSMessage class] :
+            ([filename isEqual:@"call_history.dat"] ? [ASCallRecord class] : [NSString class]));
+        for (id item in obj) if (![item isKindOfClass:itemClass]) { valid = NO; break; }
+    }
+    if (valid) return [obj mutableCopy];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:path]) [_unreadable addObject:filename];
     return [[cls alloc] init];
 }
 
-- (void)saveArchive:(id)obj named:(NSString *)filename {
-    id snapshot = [obj copy];
+- (BOOL)saveArchive:(id)obj named:(NSString *)filename {
     NSString *path = [[self storeDirectory] stringByAppendingPathComponent:filename];
-    dispatch_async(_ioQueue, ^{
-        [NSKeyedArchiver archiveRootObject:snapshot toFile:path];
+    if ([_unreadable containsObject:filename]) return NO;
+    __block BOOL saved = NO;
+    dispatch_sync(_ioQueue, ^{
+        @try {
+            NSData *data = [NSKeyedArchiver archivedDataWithRootObject:obj];
+            saved = ASWritePrivateFile(data, path);
+        } @catch (NSException *exception) { saved = NO; }
     });
+    return saved;
 }
 
 #pragma mark - Settings
@@ -136,8 +159,8 @@ static NSString *const kASKeepAliveKey      = @"airsim.ios6.voip_keepalive";
     return nil;
 }
 
-- (void)upsertPairedDevice:(ASPairedDevice *)device {
-    if (device.agentID.length == 0) return;
+- (BOOL)upsertPairedDevice:(ASPairedDevice *)device {
+    if (device.agentID.length == 0) return NO;
     @synchronized(_devices) {
         NSUInteger idx = NSNotFound;
         for (NSUInteger i = 0; i < _devices.count; i++) {
@@ -147,29 +170,27 @@ static NSString *const kASKeepAliveKey      = @"airsim.ios6.voip_keepalive";
                 break;
             }
         }
-        if (idx != NSNotFound) {
-            _devices[idx] = device;
-        } else {
-            [_devices addObject:device];
-        }
-        [self saveArchive:_devices named:@"paired_devices.dat"];
+        NSMutableArray *updated = [_devices mutableCopy];
+        if (idx != NSNotFound) updated[idx] = device;
+        else [updated addObject:device];
+        if (![self saveArchive:updated named:@"paired_devices.dat"]) return NO;
+        [_devices setArray:updated];
+        return YES;
     }
 }
 
-- (void)removePairedDevice:(NSString *)agentID {
-    if (agentID.length == 0) return;
+- (BOOL)removePairedDevice:(NSString *)agentID {
+    if (agentID.length == 0) return NO;
     @synchronized(_devices) {
-        for (NSInteger i = (NSInteger)_devices.count - 1; i >= 0; i--) {
-            ASPairedDevice *d = _devices[(NSUInteger)i];
-            if ([d.agentID isEqualToString:agentID]) {
-                [_devices removeObjectAtIndex:(NSUInteger)i];
-            }
+        NSMutableArray *updated = [_devices mutableCopy];
+        for (ASPairedDevice *d in _devices) {
+            if ([d.agentID isEqualToString:agentID]) [updated removeObject:d];
         }
-        [self saveArchive:_devices named:@"paired_devices.dat"];
+        if (![self saveArchive:updated named:@"paired_devices.dat"]) return NO;
+        [_devices setArray:updated];
     }
-    if ([self.selectedAgentID isEqualToString:agentID]) {
-        self.selectedAgentID = nil;
-    }
+    if ([self.selectedAgentID isEqualToString:agentID]) self.selectedAgentID = nil;
+    return YES;
 }
 
 #pragma mark - SMS
@@ -232,7 +253,13 @@ static NSString *const kASKeepAliveKey      = @"airsim.ios6.voip_keepalive";
 }
 
 - (NSArray *)commitInbox:(NSArray *)messages {
+    return [self commitInbox:messages acknowledgedIDs:NULL];
+}
+
+- (NSArray *)commitInbox:(NSArray *)messages acknowledgedIDs:(NSArray **)ids {
+    if (ids) *ids = @[];
     if (messages.count == 0) return @[];
+    if ([_unreadable containsObject:@"sms_history.dat"] || [_unreadable containsObject:@"sms_deleted.dat"]) return nil;
     NSMutableArray *added = [NSMutableArray array];
     @synchronized(_smsMessages) {
         NSMutableDictionary *byKey = [NSMutableDictionary dictionary];
@@ -256,7 +283,7 @@ static NSString *const kASKeepAliveKey      = @"airsim.ios6.voip_keepalive";
                     existing.simSlot = m.simSlot;
                     changed = YES;
                 }
-                if (existing.sender.length == 0 && m.sender.length > 0) {
+                if ((existing.sender.length == 0 || [existing.sender isEqual:@"未知号码"]) && m.sender.length > 0 && ![existing.sender isEqual:m.sender]) {
                     existing.sender = m.sender;
                     changed = YES;
                 }
@@ -274,53 +301,65 @@ static NSString *const kASKeepAliveKey      = @"airsim.ios6.voip_keepalive";
                 return [b.timestamp compare:a.timestamp];
             }];
             if (sorted.count > 1000) sorted = [sorted subarrayWithRange:NSMakeRange(0, 1000)];
+            if (![self saveArchive:sorted named:@"sms_history.dat"]) return nil;
             [_smsMessages setArray:sorted];
-            [self saveArchive:_smsMessages named:@"sms_history.dat"];
+            [added filterUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(id item, NSDictionary *bindings) {
+                (void)bindings;
+                return [sorted containsObject:item];
+            }]];
+        }
+        if (ids) {
+            // Recheck disk even for duplicates: a previous save or deletion may have failed.
+            if (!changed && ![self saveArchive:_smsMessages named:@"sms_history.dat"]) return nil;
+            if (_deletedSMSKeys.count && ![self saveArchive:_deletedSMSKeys named:@"sms_deleted.dat"]) return nil;
+            NSMutableSet *retained = [NSMutableSet setWithSet:_deletedSMSKeys];
+            for (ASSMSMessage *item in _smsMessages) [retained addObject:item.uniqueKey];
+            NSMutableSet *ack = [NSMutableSet set];
+            for (ASSMSMessage *item in messages) {
+                if (item.deliveryID.length && [retained containsObject:item.uniqueKey]) [ack addObject:item.deliveryID];
+            }
+            *ids = [ack allObjects];
         }
     }
     return added;
 }
 
-- (void)appendOutgoingSMSTo:(NSString *)recipient content:(NSString *)content agentID:(NSString *)agentID simSlot:(NSString *)simSlot {
+- (BOOL)appendOutgoingSMSTo:(NSString *)recipient content:(NSString *)content agentID:(NSString *)agentID simSlot:(NSString *)simSlot {
     ASSMSMessage *m = [[ASSMSMessage alloc] init];
+    m.deliveryID = [@"local-" stringByAppendingString:[[NSUUID UUID] UUIDString]];
     m.sender = recipient ?: @"";
     m.content = content ?: @"";
     m.timestamp = [NSDate date];
     m.isOutgoing = YES;
     m.sourceAgentID = agentID;
     m.simSlot = simSlot;
-    [self mergeIncomingSMSMessages:@[m]];
+    return [self commitInbox:@[m]].count == 1;
 }
 
-- (void)deleteSMSMessage:(ASSMSMessage *)message {
-    if (!message) return;
+- (BOOL)deleteSMSMatching:(BOOL (^)(ASSMSMessage *))matches {
     @synchronized(_smsMessages) {
-        NSString *key = message.uniqueKey;
-        [_deletedSMSKeys addObject:key];
-        for (NSInteger i = (NSInteger)_smsMessages.count - 1; i >= 0; i--) {
-            ASSMSMessage *m = _smsMessages[(NSUInteger)i];
-            if ([m.uniqueKey isEqualToString:key]) {
-                [_smsMessages removeObjectAtIndex:(NSUInteger)i];
-            }
+        if ([_unreadable containsObject:@"sms_history.dat"]) return NO;
+        NSMutableSet *deleted = [_deletedSMSKeys mutableCopy];
+        NSMutableArray *kept = [NSMutableArray array];
+        for (ASSMSMessage *m in _smsMessages) {
+            if (matches(m)) [deleted addObject:m.uniqueKey];
+            else [kept addObject:m];
         }
-        [self saveArchive:_smsMessages named:@"sms_history.dat"];
-        [self saveArchive:_deletedSMSKeys named:@"sms_deleted.dat"];
+        if (kept.count == _smsMessages.count) return YES;
+        if (![self saveArchive:deleted named:@"sms_deleted.dat"]) return NO;
+        [_deletedSMSKeys setSet:deleted];
+        [_smsMessages setArray:kept];
+        return [self saveArchive:kept named:@"sms_history.dat"];
     }
 }
 
-- (void)deleteSMSThreadForSender:(NSString *)sender {
-    if (sender.length == 0) return;
-    @synchronized(_smsMessages) {
-        for (NSInteger i = (NSInteger)_smsMessages.count - 1; i >= 0; i--) {
-            ASSMSMessage *m = _smsMessages[(NSUInteger)i];
-            if ([m.sender isEqualToString:sender]) {
-                [_deletedSMSKeys addObject:m.uniqueKey];
-                [_smsMessages removeObjectAtIndex:(NSUInteger)i];
-            }
-        }
-        [self saveArchive:_smsMessages named:@"sms_history.dat"];
-        [self saveArchive:_deletedSMSKeys named:@"sms_deleted.dat"];
-    }
+- (BOOL)deleteSMSMessage:(ASSMSMessage *)message {
+    NSString *key = message.uniqueKey;
+    return key.length && [self deleteSMSMatching:^BOOL(ASSMSMessage *m) { return [m.uniqueKey isEqual:key]; }];
+}
+
+- (BOOL)deleteSMSThreadForSender:(NSString *)sender {
+    return sender.length && [self deleteSMSMatching:^BOOL(ASSMSMessage *m) { return [m.sender isEqual:sender]; }];
 }
 
 #pragma mark - Call History
@@ -335,11 +374,8 @@ static NSString *const kASKeepAliveKey      = @"airsim.ios6.voip_keepalive";
     if (records.count == 0) return;
     @synchronized(_callHistory) {
         NSMutableDictionary *byID = [NSMutableDictionary dictionary];
-        for (ASCallRecord *r in _callHistory) {
-            if (r.callID.length > 0) byID[r.callID] = r;
-        }
-        for (ASCallRecord *r in records) {
-            if (r.callID.length > 0) byID[r.callID] = r;
+        for (ASCallRecord *r in [_callHistory arrayByAddingObjectsFromArray:records]) {
+            if (r.callID.length > 0) byID[@[r.sourceAgentID ?: @"", r.callID]] = r;
         }
         NSArray *sorted = [[byID allValues] sortedArrayUsingComparator:^NSComparisonResult(ASCallRecord *a, ASCallRecord *b) {
             return [b.startedAt compare:a.startedAt];

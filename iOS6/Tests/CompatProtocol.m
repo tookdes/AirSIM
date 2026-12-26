@@ -6,6 +6,7 @@
 #import <stdio.h>
 #import <string.h>
 
+extern int ASRunOfflineTests(void);
 static int gFailed;
 
 static void ASExpect(BOOL ok, const char *name) {
@@ -116,6 +117,31 @@ int main(int argc, char **argv) {
         uint8_t last = ((uint8_t *)tampered.mutableBytes)[tampered.length - 1] ^= 0xff;
         (void)last;
         ASExpect([ASVoBLEProtocol decodeControlEnvelope:tampered controlKey:key] == nil, "ble rejects bad tag");
+        ASVoBLESessionKeys *keys = [ASVoBLEProtocol deriveSessionKeysWithPairingKey:key sessionID:@"session" callID:@"call-1" generation:4];
+        NSData *scoped = [ASVoBLEProtocol encodeControlEnvelopeWithCommand:@"dtmf" payload:body sessionID:@"session" callID:@"call-1" generation:4 controlKey:keys.controlKey timestampMs:1700000000000ULL];
+        ASExpect([ASVoBLEProtocol decodeControlEnvelope:scoped pairingKey:key sessionID:@"session"].generation == 4, "ble call-scoped session key");
+        ASExpect(![ASVoBLEProtocol decodeControlEnvelope:scoped pairingKey:key sessionID:@"other"], "ble rejects wrong session");
+        ASExpect(![ASVoBLEProtocol decodeControlEnvelope:packet pairingKey:key sessionID:@"session"], "ble rejects unscoped key");
+        ASVoBLEMessageReassembler *reassembler = [ASVoBLEMessageReassembler new];
+        NSArray *frags = [ASVoBLEProtocol fragmentMessage:scoped type:ASVoBLEMessageTypeControl messageID:77 chunkLimit:20];
+        NSData *assembled = nil;
+        ASVoBLEMessageType kind = 0;
+        for (NSData *part in frags) assembled = [reassembler ingestFragment:part outType:&kind];
+        ASExpect(frags.count > 1 && [assembled isEqual:scoped] && kind == ASVoBLEMessageTypeControl, "ble 20-byte control fragments");
+        ASExpect(![ASVoWLANRoute permitsPlainHost:@"192.168.1.2\r\n"] && ![ASVoWLANRoute permitsPlainHost:@"127.0.0.1"] &&
+                 [ASVoWLANRoute permitsPlainHost:@"100.127.1.2"], "manual host policy");
+        NSData *silence = [NSMutableData dataWithLength:320];
+        NSArray *audioFragments = [ASVoBLEProtocol encodeAudioFragmentsFromPCM:silence direction:ASVoBLEAudioDirectionDownlink
+            streamID:1 sequence:7 timestamp:1120 mediaKey:keys.mediaKey chunkLimit:48];
+        ASVoBLEAudioReassembler *audio = [ASVoBLEAudioReassembler new];
+        NSData *decodedAudio = nil;
+        for (NSData *fragment in audioFragments) decodedAudio = [audio ingestAudioFragment:fragment mediaKey:keys.mediaKey];
+        ASExpect(audioFragments.count > 1 && [decodedAudio isEqual:silence], "ble authenticated downlink fragments");
+        for (NSData *fragment in audioFragments) decodedAudio = [audio ingestAudioFragment:fragment mediaKey:keys.mediaKey];
+        ASExpect(!decodedAudio, "ble rejects duplicate audio sequence");
+        ASExpect(![ASVoBLEProtocol encodeAudioFragmentsFromPCM:silence direction:ASVoBLEAudioDirectionUplink
+            streamID:1 sequence:8 timestamp:1280 mediaKey:keys.mediaKey chunkLimit:20], "ble respects fragment limit on small MTU");
+        gFailed += ASRunOfflineTests();
     }
     printf(gFailed ? "FAILED %d\n" : "PASS: protocol compatibility\n", gFailed);
     return gFailed ? 1 : 0;

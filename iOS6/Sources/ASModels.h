@@ -1,5 +1,26 @@
 #import <Foundation/Foundation.h>
 
+// NSNumber equality considers JSON 1 and true equal. Only an actual boolean
+// is a positive capability or command receipt on the Android wire.
+static inline BOOL ASJSONTrue(id value) {
+    return value == (__bridge id)kCFBooleanTrue;
+}
+static inline BOOL ASPositiveReceipt(NSDictionary *reply, NSString *key) {
+    if (![reply isKindOfClass:[NSDictionary class]] || reply[@"error"] ||
+        (reply[@"success"] && !ASJSONTrue(reply[@"success"]))) return NO;
+    if ([key isEqual:@"dialing"] && reply[@"deduplicated"] &&
+        reply[@"deduplicated"] != (__bridge id)kCFBooleanFalse) return NO;
+    return ASJSONTrue(reply[key]);
+}
+static inline BOOL ASSMSAckReceipt(NSDictionary *reply) {
+    if (![reply isKindOfClass:[NSDictionary class]]) return NO;
+    if (reply[@"accepted"]) return ASPositiveReceipt(reply, @"accepted");
+    NSNumber *count = reply[@"acknowledged"];
+    return !reply[@"error"] && (!reply[@"success"] || ASJSONTrue(reply[@"success"])) &&
+        [count isKindOfClass:[NSNumber class]] && CFGetTypeID((__bridge CFTypeRef)count) == CFNumberGetTypeID() &&
+        !CFNumberIsFloatType((__bridge CFNumberRef)count) && count.longLongValue >= 0;
+}
+
 typedef NS_ENUM(NSInteger, ASConnectionMode) {
     ASConnectionModeAutomatic = 0,
     ASConnectionModeLocalDual = 1,

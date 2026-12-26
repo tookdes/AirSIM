@@ -246,16 +246,24 @@ static void ASSetTile(UIButton *button, UIImage *normal, UIImage *pressed, CGRec
     }
 }
 
+- (void (^)(NSError *))controlFeedback {
+    NSString *callID = [ASAppController sharedController].activeCall.callID;
+    return ^(NSError *error) {
+        if (!error || ![callID isEqual:[ASAppController sharedController].activeCall.callID]) return;
+        [[[UIAlertView alloc] initWithTitle:@"通话操作未确认" message:error.localizedDescription delegate:nil cancelButtonTitle:@"知道了" otherButtonTitles:nil] show];
+    };
+}
+
 - (void)onAnswer {
-    [[ASAppController sharedController] answerActiveCallWithCompletion:nil];
+    [[ASAppController sharedController] answerActiveCallWithCompletion:[self controlFeedback]];
 }
 
 - (void)onReject {
-    [[ASAppController sharedController] rejectActiveCallWithCompletion:nil];
+    [[ASAppController sharedController] rejectActiveCallWithCompletion:[self controlFeedback]];
 }
 
 - (void)onHangup {
-    [[ASAppController sharedController] hangupActiveCallWithCompletion:nil];
+    [[ASAppController sharedController] hangupActiveCallWithCompletion:[self controlFeedback]];
 }
 
 - (void)onToggleMute {

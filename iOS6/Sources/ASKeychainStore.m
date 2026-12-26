@@ -1,6 +1,6 @@
 #import "ASKeychainStore.h"
 #import <Security/Security.h>
-#import <sys/stat.h>
+#import "ASPrivateFile.h"
 
 static NSString *ASFallbackStorePath(void) {
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
@@ -12,27 +12,23 @@ static NSString *ASFallbackStorePath(void) {
 static NSMutableDictionary *ASLoadFallbackDict(void) {
     NSString *path = ASFallbackStorePath();
     NSData *raw = [NSData dataWithContentsOfFile:path];
-    if (!raw) return [NSMutableDictionary dictionary];
+    if (!raw) return [[NSFileManager defaultManager] fileExistsAtPath:path] ? nil : [NSMutableDictionary dictionary];
     id obj = [NSPropertyListSerialization propertyListWithData:raw
                                                        options:NSPropertyListMutableContainersAndLeaves
                                                         format:NULL
                                                          error:NULL];
     if ([obj isKindOfClass:[NSMutableDictionary class]]) return (NSMutableDictionary *)obj;
-    return [NSMutableDictionary dictionary];
+    return nil;
 }
 
 static BOOL ASSaveFallbackDict(NSDictionary *dict) {
+    if (!dict) return NO;
     NSString *path = ASFallbackStorePath();
     NSData *raw = [NSPropertyListSerialization dataWithPropertyList:dict
                                                              format:NSPropertyListBinaryFormat_v1_0
                                                             options:0
                                                               error:NULL];
-    if (!raw) return NO;
-    BOOL ok = [raw writeToFile:path atomically:YES];
-    if (ok) {
-        chmod([path fileSystemRepresentation], 0600);
-    }
-    return ok;
+    return ASWritePrivateFile(raw, path);
 }
 
 @implementation ASKeychainStore
@@ -49,19 +45,22 @@ static BOOL ASSaveFallbackDict(NSDictionary *dict) {
         (__bridge id)kSecAttrService: service,
         (__bridge id)kSecAttrAccount: account
     };
-    SecItemDelete((__bridge CFDictionaryRef)baseQuery);
-
     NSMutableDictionary *addQuery = [baseQuery mutableCopy];
     addQuery[(__bridge id)kSecValueData] = data;
     addQuery[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
 
-    OSStatus status = SecItemAdd((__bridge CFDictionaryRef)addQuery, NULL);
-    // Always mirror into 0600 fallback file so broken jailbreak securityd never loses secrets.
     @synchronized(self) {
+        OSStatus status = SecItemAdd((__bridge CFDictionaryRef)addQuery, NULL);
+        if (status == errSecDuplicateItem) {
+            NSDictionary *attributes = @{(__bridge id)kSecValueData:data};
+            status = SecItemUpdate((__bridge CFDictionaryRef)baseQuery, (__bridge CFDictionaryRef)attributes);
+        }
+        // Keep the jailbreak fallback, but never overwrite an unreadable store.
         NSMutableDictionary *dict = ASLoadFallbackDict();
         dict[[self fallbackKeyForService:service account:account]] = data;
         BOOL fallbackOK = ASSaveFallbackDict(dict);
-        return (status == errSecSuccess) || fallbackOK;
+        if (status != errSecSuccess && !fallbackOK) return NO;
+        return [[self loadDataForService:service account:account] isEqual:data];
     }
 }
 

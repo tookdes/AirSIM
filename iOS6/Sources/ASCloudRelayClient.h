@@ -12,11 +12,13 @@
 /// Cloud Relay HTTPS + WSS client built on ASTLSHTTPClient & ASWebSocketClient (mbedTLS 1.2).
 /// Supports:
 /// - Deterministic device_id (UUIDv4 from SHA-256(device_secret))
-/// - GET /healthz, POST /v1/devices/register, POST /v1/devices/status
+/// - GET /healthz and authenticated POST /v1/devices/status for existing registrations.
+///   This client cannot register with the standard Worker without an APNs token.
 /// - POST /v2/commands/enqueue & /v2/commands/result (dial, send_sms, dtmf)
 /// - POST /v2/calls/<call_uuid>/actions (answer, reject, end)
 /// - Full-duplex 8kHz s16le PCM over WSS (<media_url>?role=iphone&token=<call_secret>)
-/// - 6-step diagnostic self-test
+/// - 6-step read-only diagnostic self-test
+/// Invoke on the main thread. Delegate and completion callbacks run there too.
 @interface ASCloudRelayClient : NSObject
 
 + (instancetype)sharedClient;
@@ -32,9 +34,12 @@
 - (void)startPolling;
 - (void)stopPolling;
 - (void)refreshStatusNow;
+/// Only authenticated online routing-v1 agents qualify. An empty target requires a unique candidate.
+- (NSString *)resolvedAgentID:(NSString *)agentID;
 
 - (void)registerDeviceWithCompletion:(void (^)(BOOL ok, NSError *error))completion;
 
+/// Success means authenticated call identity accepted, not carrier connection.
 - (void)dialNumber:(NSString *)number
      targetAgentID:(NSString *)agentID
         simAccount:(NSString *)simAccount

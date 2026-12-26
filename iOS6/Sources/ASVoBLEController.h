@@ -26,6 +26,8 @@
 + (instancetype)sharedController;
 
 @property (nonatomic, weak) id<ASVoBLEControllerDelegate> delegate;
+@property (nonatomic, weak) id<ASVoBLEControllerDelegate> pairingDelegate;
+@property (nonatomic, readonly) NSString *authenticatedIdentity;
 @property (nonatomic, readonly) BOOL bluetoothPoweredOn;
 @property (nonatomic, readonly) BOOL isReady;
 @property (nonatomic, readonly) BOOL isAudioActive;
@@ -39,15 +41,20 @@
 - (void)connectToPeripheral:(CBPeripheral *)peripheral;
 - (void)disconnect;
 - (void)confirmPairingSAS;
+// Pass the original code object delivered to the alert, not a later pendingSASCode.
+- (void)confirmPairingSASCode:(NSString *)code;
 - (void)unpairCurrentDevice;
 
 // Call & SMS controls over VoBLE ControlRX
 - (void)dialNumber:(NSString *)number completion:(void (^)(NSError *error))completion;
+- (void)dialNumber:(NSString *)number localID:(NSString *)localID simAccount:(NSString *)account completion:(void (^)(NSError *error))completion;
 - (void)answerCall:(NSString *)callID completion:(void (^)(NSError *error))completion;
 - (void)rejectCall:(NSString *)callID completion:(void (^)(NSError *error))completion;
 - (void)hangupCall:(NSString *)callID completion:(void (^)(NSError *error))completion;
 - (void)sendDTMF:(NSString *)digit callID:(NSString *)callID completion:(void (^)(NSError *error))completion;
 - (void)sendSMSTo:(NSString *)number text:(NSString *)text completion:(void (^)(NSError *error))completion;
+
+- (void)sendSMSTo:(NSString *)number text:(NSString *)text simAccount:(NSString *)account completion:(void (^)(NSError *error))completion;
 
 // Full-duplex G.711 u-law + AES-256-GCM audio bridge
 - (void)startAudioForCallID:(NSString *)callID;

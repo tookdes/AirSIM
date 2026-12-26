@@ -39,6 +39,8 @@ static UIImage *ASKeyImage(UIImage *sheet, NSUInteger index) {
     UIButton *_simButton;
     NSMutableString *_dialedNumber;
     NSString *_selectedSIMSlotID;
+    NSString *_simAgentID;
+    NSArray *_displayedSlots;
 }
 @end
 
@@ -165,6 +167,12 @@ static UIImage *ASKeyImage(UIImage *sheet, NSUInteger index) {
 
 - (void)updateStatusBanner {
     ASAppController *ctrl = [ASAppController sharedController];
+    NSString *agentID = [ASLocalHistoryStore sharedStore].selectedAgentID;
+    if (_selectedSIMSlotID && (![_simAgentID isEqual:agentID] ||
+        ![[[[ASLocalHistoryStore sharedStore] deviceForAgentID:agentID].simSlots valueForKey:@"slotID"] containsObject:_selectedSIMSlotID])) {
+        _selectedSIMSlotID = nil;
+        [_simButton setTitle:@"默认 SIM 卡" forState:UIControlStateNormal];
+    }
     _statusBanner.text = ctrl.statusSummary;
     _statusBanner.textColor = ctrl.activeTransport == ASActiveTransportNone
         ? [UIColor colorWithRed:1 green:0.95 blue:0.83 alpha:1] : [UIColor whiteColor];
@@ -219,7 +227,9 @@ static UIImage *ASKeyImage(UIImage *sheet, NSUInteger index) {
                                          destructiveButtonTitle:nil
                                               otherButtonTitles:nil];
     [sheet addButtonWithTitle:@"默认 SIM 卡"];
-    for (ASSIMSlot *slot in dev.simSlots) {
+    _simAgentID = [aid copy];
+    _displayedSlots = [dev.simSlots copy];
+    for (ASSIMSlot *slot in _displayedSlots) {
         [sheet addButtonWithTitle:[slot displayName]];
     }
     sheet.cancelButtonIndex = [sheet addButtonWithTitle:@"取消"];
@@ -236,8 +246,9 @@ static UIImage *ASKeyImage(UIImage *sheet, NSUInteger index) {
     NSString *aid = [[ASLocalHistoryStore sharedStore] selectedAgentID];
     ASPairedDevice *dev = [[ASLocalHistoryStore sharedStore] deviceForAgentID:aid];
     NSUInteger idx = (NSUInteger)(buttonIndex - 1);
-    if (idx < dev.simSlots.count) {
-        ASSIMSlot *slot = dev.simSlots[idx];
+    if (idx < _displayedSlots.count && [_simAgentID isEqual:aid]) {
+        ASSIMSlot *slot = _displayedSlots[idx];
+        if (![[dev.simSlots valueForKey:@"slotID"] containsObject:slot.slotID]) return;
         _selectedSIMSlotID = slot.slotID;
         [_simButton setTitle:[slot displayName] forState:UIControlStateNormal];
     }

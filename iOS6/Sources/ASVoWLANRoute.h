@@ -10,6 +10,7 @@
 @property (nonatomic, readonly) NSDictionary *health;
 @property (nonatomic, readonly) BOOL scopedPCM;
 @property (nonatomic, readonly) BOOL ownedDial;
++ (BOOL)permitsPlainHost:(NSString *)host;
 + (NSArray *)endpointsFromTXT:(NSDictionary *)txt;
 + (instancetype)probeEndpoint:(ASVoWLANEndpoint *)endpoint agentID:(NSString *)agentID credential:(ASVoWLANCredential *)credential;
 - (BOOL)matchesRoute:(ASVoWLANRoute *)other;

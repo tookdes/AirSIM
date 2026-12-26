@@ -16,6 +16,8 @@ NSString * const ASAppSMSDidUpdateNotification   = @"ASAppSMSDidUpdateNotificati
 @property (nonatomic, strong, readwrite) ASCallRecord *activeCall;
 @property (nonatomic, readwrite) ASActiveTransport activeCallTransport;
 @property (nonatomic, copy, readwrite) NSString *statusSummary;
+@property (nonatomic) BOOL lanStarted;
+@property (nonatomic) BOOL relayStarted;
 @end
 
 @implementation ASAppController
@@ -42,34 +44,55 @@ NSString * const ASAppSMSDidUpdateNotification   = @"ASAppSMSDidUpdateNotificati
 
 - (void)startAllServices {
     [[ASContactStore sharedStore] refreshContactsWithCompletion:nil];
-    [[ASVoWLANClient sharedClient] start];
-    [[ASCloudRelayClient sharedClient] startPolling];
-    [self recomputeTransport];
+    [self refreshNow];
 }
 
 - (void)stopAllServices {
+    self.lanStarted = self.relayStarted = NO;
     [[ASVoWLANClient sharedClient] stop];
     [[ASCloudRelayClient sharedClient] stopPolling];
+    [[ASCloudRelayClient sharedClient] stopMediaSession];
+    [[ASVoBLEController sharedController] disconnect];
+    [self handleIncomingOrUpdatedCall:nil fromTransport:self.activeCallTransport];
 }
 
 - (void)refreshNow {
-    [[ASVoWLANClient sharedClient] probeNow];
-    [[ASCloudRelayClient sharedClient] refreshStatusNow];
+    ASConnectionMode mode = [ASLocalHistoryStore sharedStore].connectionMode;
+    BOOL wantLAN = (mode != ASConnectionModeCloud && mode != ASConnectionModeVoBLE) || self.activeCallTransport == ASActiveTransportVoWLAN;
+    BOOL wantRelay = mode == ASConnectionModeCloud || mode == ASConnectionModeAutomatic || self.activeCallTransport == ASActiveTransportCloud;
+    if (wantLAN != self.lanStarted) {
+        self.lanStarted = wantLAN;
+        if (wantLAN) [[ASVoWLANClient sharedClient] start];
+        else [[ASVoWLANClient sharedClient] stop];
+    } else if (wantLAN) [[ASVoWLANClient sharedClient] probeNow];
+    if (wantRelay != self.relayStarted) {
+        self.relayStarted = wantRelay;
+        if (wantRelay) [[ASCloudRelayClient sharedClient] startPolling];
+        else [[ASCloudRelayClient sharedClient] stopPolling];
+    } else if (wantRelay) [[ASCloudRelayClient sharedClient] refreshStatusNow];
     [self recomputeTransport];
 }
 
 - (void)performBackgroundKeepAliveTick {
-    [[ASVoWLANClient sharedClient] probeNow];
-    [[ASCloudRelayClient sharedClient] refreshStatusNow];
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self performBackgroundKeepAliveTick]; });
+        return;
+    }
+    if (![ASLocalHistoryStore sharedStore].backgroundVoIPKeepAlive) return;
+    if (self.lanStarted) [[ASVoWLANClient sharedClient] probeNow];
+    if (self.relayStarted) [[ASCloudRelayClient sharedClient] refreshStatusNow];
 }
 
 #pragma mark - Transport Routing
 
 - (void)recomputeTransport {
     ASConnectionMode mode = [[ASLocalHistoryStore sharedStore] connectionMode];
-    BOOL vowlan = [ASVoWLANClient sharedClient].isOnline;
-    BOOL voble  = [ASVoBLEController sharedController].isReady;
-    BOOL cloud  = [ASCloudRelayClient sharedClient].isOnline;
+    NSString *selected = [ASLocalHistoryStore sharedStore].selectedAgentID;
+    ASVoWLANClient *lan = [ASVoWLANClient sharedClient];
+    ASVoBLEController *ble = [ASVoBLEController sharedController];
+    BOOL vowlan = lan.isOnline && (!selected.length || [selected isEqual:lan.activeAgentID]);
+    BOOL voble = ble.isReady && ble.authenticatedIdentity.length && (!selected.length || [selected isEqual:ble.authenticatedIdentity]);
+    BOOL cloud = [[ASCloudRelayClient sharedClient] resolvedAgentID:selected].length > 0;
 
     ASActiveTransport chosen = ASActiveTransportNone;
     switch (mode) {
@@ -127,6 +150,18 @@ NSString * const ASAppSMSDidUpdateNotification   = @"ASAppSMSDidUpdateNotificati
 
 #pragma mark - Unified Call Handling
 
+- (void)stopUnusedCallServices {
+    ASConnectionMode mode = [ASLocalHistoryStore sharedStore].connectionMode;
+    if (self.lanStarted && (mode == ASConnectionModeCloud || mode == ASConnectionModeVoBLE)) {
+        self.lanStarted = NO;
+        [[ASVoWLANClient sharedClient] stop];
+    }
+    if (self.relayStarted && mode != ASConnectionModeCloud && mode != ASConnectionModeAutomatic) {
+        self.relayStarted = NO;
+        [[ASCloudRelayClient sharedClient] stopPolling];
+    }
+}
+
 - (void)handleIncomingOrUpdatedCall:(ASCallRecord *)call fromTransport:(ASActiveTransport)transport {
     if (!call) {
         if (self.activeCall && self.activeCallTransport == transport) {
@@ -134,11 +169,17 @@ NSString * const ASAppSMSDidUpdateNotification   = @"ASAppSMSDidUpdateNotificati
             [[ASAudioEngine sharedEngine] stop];
             self.activeCall = nil;
             self.activeCallTransport = ASActiveTransportNone;
+            [self stopUnusedCallServices];
             [[NSNotificationCenter defaultCenter] postNotificationName:ASAppCallDidChangeNotification object:self];
         }
         return;
     }
 
+    if (self.activeCall && self.activeCallTransport != transport) return;
+    if (self.activeCall.sourceAgentID.length && ![self.activeCall.sourceAgentID isEqual:call.sourceAgentID]) return;
+    if (!self.activeCall && (transport != self.activeTransport || call.isTerminal)) return;
+    if (self.activeCall && ![self.activeCall.callID isEqual:call.callID] &&
+        (![self.activeCall.callID hasPrefix:@"out-"] || ![call.direction isEqual:@"outgoing"])) return;
     BOOL isNewIncoming = ([call.state isEqualToString:@"incoming"] && ![self.activeCall.callID isEqualToString:call.callID]);
     if ([call isTerminal]) {
         [[ASAudioEngine sharedEngine] stopTone];
@@ -146,12 +187,13 @@ NSString * const ASAppSMSDidUpdateNotification   = @"ASAppSMSDidUpdateNotificati
         [[ASLocalHistoryStore sharedStore] appendCallRecord:call];
         self.activeCall = nil;
         self.activeCallTransport = ASActiveTransportNone;
+        [self stopUnusedCallServices];
     } else {
         self.activeCall = call;
         self.activeCallTransport = transport;
         if ([call.state isEqualToString:@"incoming"]) {
-            [[ASAudioEngine sharedEngine] playIncomingRingtone];
             if (isNewIncoming) {
+                [[ASAudioEngine sharedEngine] playIncomingRingtone];
                 NSString *name = [[ASContactStore sharedStore] displayNameForNumber:call.number];
                 [self postLocalNotificationTitle:[NSString stringWithFormat:@"AirSIM 来电: %@", name]];
             }
@@ -176,6 +218,10 @@ NSString * const ASAppSMSDidUpdateNotification   = @"ASAppSMSDidUpdateNotificati
         return;
     }
 
+    if (self.activeCall) {
+        if (completion) completion([NSError errorWithDomain:@"com.airsim.ios6" code:-3 userInfo:@{NSLocalizedDescriptionKey:@"已有通话正在进行"}]);
+        return;
+    }
     ASActiveTransport tr = self.activeTransport;
     if (tr == ASActiveTransportNone) {
         if (completion) completion([NSError errorWithDomain:@"com.airsim.ios6" code:-2
@@ -184,28 +230,28 @@ NSString * const ASAppSMSDidUpdateNotification   = @"ASAppSMSDidUpdateNotificati
     }
 
     ASCallRecord *localCall = [[ASCallRecord alloc] init];
-    localCall.callID = [NSString stringWithFormat:@"out-%lld", (long long)[[NSDate date] timeIntervalSince1970]];
+    localCall.callID = [@"out-" stringByAppendingString:[[NSUUID UUID] UUIDString]];
     localCall.direction = @"outgoing";
     localCall.state = @"dialing";
     localCall.number = clean;
     localCall.startedAt = [NSDate date];
-    localCall.sourceAgentID = [[ASLocalHistoryStore sharedStore] selectedAgentID];
+    localCall.sourceAgentID = tr == ASActiveTransportVoWLAN ? [ASVoWLANClient sharedClient].activeAgentID :
+        (tr == ASActiveTransportVoBLE ? [ASVoBLEController sharedController].authenticatedIdentity :
+         [[ASCloudRelayClient sharedClient] resolvedAgentID:[ASLocalHistoryStore sharedStore].selectedAgentID]);
 
     if (tr == ASActiveTransportVoWLAN) {
         [self handleIncomingOrUpdatedCall:localCall fromTransport:ASActiveTransportVoWLAN];
-        [[ASVoWLANClient sharedClient] dialNumber:clean simAccount:simAccount completion:^(NSError *error) {
-            if (error) {
+        [[ASVoWLANClient sharedClient] dialNumber:clean localID:localCall.callID simAccount:simAccount completion:^(NSError *error) {
+            if (error && self.activeCall == localCall) {
                 localCall.state = @"ended";
                 [self handleIncomingOrUpdatedCall:localCall fromTransport:ASActiveTransportVoWLAN];
-            } else {
-                [[ASVoWLANClient sharedClient] startPCMForCall:localCall];
             }
             if (completion) completion(error);
         }];
     } else if (tr == ASActiveTransportVoBLE) {
         [self handleIncomingOrUpdatedCall:localCall fromTransport:ASActiveTransportVoBLE];
-        [[ASVoBLEController sharedController] dialNumber:clean completion:^(NSError *error) {
-            if (error) {
+        [[ASVoBLEController sharedController] dialNumber:clean localID:localCall.callID simAccount:simAccount completion:^(NSError *error) {
+            if (error && self.activeCall == localCall) {
                 localCall.state = @"ended";
                 [self handleIncomingOrUpdatedCall:localCall fromTransport:ASActiveTransportVoBLE];
             }
@@ -213,14 +259,14 @@ NSString * const ASAppSMSDidUpdateNotification   = @"ASAppSMSDidUpdateNotificati
         }];
     } else if (tr == ASActiveTransportCloud) {
         [self handleIncomingOrUpdatedCall:localCall fromTransport:ASActiveTransportCloud];
-        NSString *aid = [[ASLocalHistoryStore sharedStore] selectedAgentID];
+        NSString *aid = localCall.sourceAgentID;
         [[ASCloudRelayClient sharedClient] dialNumber:clean targetAgentID:aid simAccount:simAccount completion:^(ASCloudCallInfo *callInfo, NSError *error) {
-            if (error) {
+            if (error && self.activeCall == localCall) {
                 localCall.state = @"ended";
                 [self handleIncomingOrUpdatedCall:localCall fromTransport:ASActiveTransportCloud];
-            } else if (callInfo) {
+            } else if (callInfo && self.activeCall == localCall) {
                 localCall.callID = callInfo.callID;
-                localCall.state = @"active";
+                localCall.state = @"dialing";
                 [self handleIncomingOrUpdatedCall:localCall fromTransport:ASActiveTransportCloud];
             }
             if (completion) completion(error);
@@ -234,52 +280,51 @@ NSString * const ASAppSMSDidUpdateNotification   = @"ASAppSMSDidUpdateNotificati
     NSString *cid = self.activeCall.callID;
     ASActiveTransport tr = self.activeCallTransport;
 
+    void (^done)(NSError *) = ^(NSError *error) {
+        if (error && self.activeCallTransport == tr && [self.activeCall.callID isEqual:cid] && [self.activeCall.state isEqual:@"incoming"]) {
+            [[ASAudioEngine sharedEngine] playIncomingRingtone];
+        }
+        if (completion) completion(error);
+    };
     if (tr == ASActiveTransportVoWLAN) {
-        [[ASVoWLANClient sharedClient] answerCall:cid completion:^(NSError *error) {
-            if (!error) [[ASVoWLANClient sharedClient] startPCMForCall:self.activeCall];
-            if (completion) completion(error);
-        }];
+        [[ASVoWLANClient sharedClient] answerCall:cid completion:done];
     } else if (tr == ASActiveTransportVoBLE) {
-        [[ASVoBLEController sharedController] answerCall:cid completion:completion];
+        [[ASVoBLEController sharedController] answerCall:cid completion:done];
     } else if (tr == ASActiveTransportCloud) {
         ASCloudCallInfo *ci = [ASCloudRelayClient sharedClient].activeCall;
-        [[ASCloudRelayClient sharedClient] performCallAction:@"answer" callInfo:ci completion:completion];
+        [[ASCloudRelayClient sharedClient] performCallAction:@"answer" callInfo:ci completion:done];
     }
 }
 
 - (void)rejectActiveCallWithCompletion:(void (^)(NSError *error))completion {
-    if (!self.activeCall) { if (completion) completion(nil); return; }
-    [[ASAudioEngine sharedEngine] stopTone];
-    NSString *cid = self.activeCall.callID;
-    ASActiveTransport tr = self.activeCallTransport;
-    self.activeCall.state = @"ended";
-    [self handleIncomingOrUpdatedCall:self.activeCall fromTransport:tr];
-
-    if (tr == ASActiveTransportVoWLAN) {
-        [[ASVoWLANClient sharedClient] rejectCall:cid completion:completion];
-    } else if (tr == ASActiveTransportVoBLE) {
-        [[ASVoBLEController sharedController] rejectCall:cid completion:completion];
-    } else if (tr == ASActiveTransportCloud) {
-        ASCloudCallInfo *ci = [ASCloudRelayClient sharedClient].activeCall;
-        [[ASCloudRelayClient sharedClient] performCallAction:@"reject" callInfo:ci completion:completion];
-    }
+    [self finishActiveCallRejecting:YES completion:completion];
 }
 
 - (void)hangupActiveCallWithCompletion:(void (^)(NSError *error))completion {
-    if (!self.activeCall) { if (completion) completion(nil); return; }
-    [[ASAudioEngine sharedEngine] stopTone];
-    NSString *cid = self.activeCall.callID;
-    ASActiveTransport tr = self.activeCallTransport;
-    self.activeCall.state = @"ended";
-    [self handleIncomingOrUpdatedCall:self.activeCall fromTransport:tr];
+    [self finishActiveCallRejecting:NO completion:completion];
+}
 
+- (void)finishActiveCallRejecting:(BOOL)reject completion:(void (^)(NSError *error))completion {
+    ASCallRecord *original = self.activeCall;
+    if (!original) { if (completion) completion(nil); return; }
+    NSString *cid = original.callID;
+    ASActiveTransport tr = self.activeCallTransport;
+    void (^done)(NSError *) = ^(NSError *error) {
+        if (!error && self.activeCallTransport == tr && [self.activeCall.callID isEqual:cid]) {
+            self.activeCall.state = @"ended";
+            [self handleIncomingOrUpdatedCall:self.activeCall fromTransport:tr];
+        }
+        if (completion) completion(error);
+    };
     if (tr == ASActiveTransportVoWLAN) {
-        [[ASVoWLANClient sharedClient] hangupCall:cid completion:completion];
+        if (reject) [[ASVoWLANClient sharedClient] rejectCall:cid completion:done];
+        else [[ASVoWLANClient sharedClient] hangupCall:cid completion:done];
     } else if (tr == ASActiveTransportVoBLE) {
-        [[ASVoBLEController sharedController] hangupCall:cid completion:completion];
+        if (reject) [[ASVoBLEController sharedController] rejectCall:cid completion:done];
+        else [[ASVoBLEController sharedController] hangupCall:cid completion:done];
     } else if (tr == ASActiveTransportCloud) {
         ASCloudCallInfo *ci = [ASCloudRelayClient sharedClient].activeCall;
-        [[ASCloudRelayClient sharedClient] performCallAction:@"end" callInfo:ci completion:completion];
+        [[ASCloudRelayClient sharedClient] performCallAction:reject ? @"reject" : @"end" callInfo:ci completion:done];
     }
 }
 
@@ -308,10 +353,17 @@ NSString * const ASAppSMSDidUpdateNotification   = @"ASAppSMSDidUpdateNotificati
     }
 
     ASActiveTransport tr = self.activeTransport;
-    NSString *aid = [[ASLocalHistoryStore sharedStore] selectedAgentID];
+    NSString *aid = tr == ASActiveTransportVoWLAN ? [ASVoWLANClient sharedClient].activeAgentID :
+        (tr == ASActiveTransportVoBLE ? [ASVoBLEController sharedController].authenticatedIdentity :
+         [[ASCloudRelayClient sharedClient] resolvedAgentID:[ASLocalHistoryStore sharedStore].selectedAgentID]);
     void (^done)(NSError *) = ^(NSError *err) {
         if (!err) {
-            [[ASLocalHistoryStore sharedStore] appendOutgoingSMSTo:cleanNum content:cleanMsg agentID:aid simSlot:simAccount];
+            BOOL saved = [[ASLocalHistoryStore sharedStore] appendOutgoingSMSTo:cleanNum content:cleanMsg agentID:aid simSlot:simAccount];
+            if (!saved) {
+                // The network send succeeded. Do not leave the UI offering a retry.
+                [[[UIAlertView alloc] initWithTitle:@"短信已发送" message:@"本机副本未能保存，请检查存储空间，勿重复发送。"
+                    delegate:nil cancelButtonTitle:@"确定" otherButtonTitles:nil] show];
+            }
             [[NSNotificationCenter defaultCenter] postNotificationName:ASAppSMSDidUpdateNotification object:self];
         }
         if (completion) completion(err);
@@ -320,7 +372,7 @@ NSString * const ASAppSMSDidUpdateNotification   = @"ASAppSMSDidUpdateNotificati
     if (tr == ASActiveTransportVoWLAN) {
         [[ASVoWLANClient sharedClient] sendSMSTo:cleanNum message:cleanMsg simAccount:simAccount completion:done];
     } else if (tr == ASActiveTransportVoBLE) {
-        [[ASVoBLEController sharedController] sendSMSTo:cleanNum text:cleanMsg completion:done];
+        [[ASVoBLEController sharedController] sendSMSTo:cleanNum text:cleanMsg simAccount:simAccount completion:done];
     } else if (tr == ASActiveTransportCloud) {
         [[ASCloudRelayClient sharedClient] sendSMSTo:cleanNum message:cleanMsg targetAgentID:aid simAccount:simAccount completion:done];
     } else {
@@ -365,8 +417,10 @@ NSString * const ASAppSMSDidUpdateNotification   = @"ASAppSMSDidUpdateNotificati
 
 - (void)vobleController:(ASVoBLEController *)controller didReceiveSMS:(ASSMSMessage *)sms {
     (void)controller;
-    if (sms) {
-        [[ASLocalHistoryStore sharedStore] mergeIncomingSMSMessages:@[sms]];
+    ASConnectionMode mode = [ASLocalHistoryStore sharedStore].connectionMode;
+    NSString *selected = [ASLocalHistoryStore sharedStore].selectedAgentID;
+    if (mode == ASConnectionModeCloud || mode == ASConnectionModeVoWLAN || (selected.length && ![selected isEqual:sms.sourceAgentID])) return;
+    if (sms && [[[ASLocalHistoryStore sharedStore] commitInbox:@[sms]] count]) {
         NSString *name = [[ASContactStore sharedStore] displayNameForNumber:sms.sender];
         [self postLocalNotificationTitle:[NSString stringWithFormat:@"%@: %@", name, sms.content ?: @""]];
         [[NSNotificationCenter defaultCenter] postNotificationName:ASAppSMSDidUpdateNotification object:self];
@@ -379,9 +433,10 @@ NSString * const ASAppSMSDidUpdateNotification   = @"ASAppSMSDidUpdateNotificati
 }
 
 - (void)cloudRelayClient:(ASCloudRelayClient *)client didUpdateCallState:(NSString *)state callInfo:(ASCloudCallInfo *)callInfo {
-    (void)client;
-    if (!callInfo) return;
-    ASCallRecord *rec = self.activeCall ?: [[ASCallRecord alloc] init];
+    if (!callInfo || client.activeCall != callInfo) return;
+    ASCallRecord *rec = [[ASCallRecord alloc] init];
+    rec.sourceAgentID = callInfo.agentID;
+    rec.startedAt = self.activeCall.startedAt ?: [NSDate date];
     rec.callID = callInfo.callID;
     rec.number = callInfo.number;
     rec.direction = callInfo.isOutgoing ? @"outgoing" : @"incoming";
@@ -391,7 +446,8 @@ NSString * const ASAppSMSDidUpdateNotification   = @"ASAppSMSDidUpdateNotificati
 
 - (void)cloudRelayClient:(ASCloudRelayClient *)client didEndCloudCall:(ASCloudCallInfo *)callInfo error:(NSError *)error {
     (void)client; (void)callInfo; (void)error;
-    if (self.activeCall && self.activeCallTransport == ASActiveTransportCloud) {
+    if (self.activeCallTransport == ASActiveTransportCloud && [self.activeCall.callID isEqual:callInfo.callID] &&
+        (!client.activeCall || client.activeCall == callInfo)) {
         self.activeCall.state = @"ended";
         [self handleIncomingOrUpdatedCall:self.activeCall fromTransport:ASActiveTransportCloud];
     }

@@ -58,11 +58,11 @@ static uint64_t ASReadU64BE(const uint8_t *p) {
 
 #pragma mark - G.711 u-law Helpers
 
-static uint8_t ASLinearToULaw(int16_t sample) {
+static uint8_t ASLinearToULaw(int sample) {
     const int BIAS = 0x84;
     const int CLIP = 32635;
     int sign = (sample >> 8) & 0x80;
-    if (sign != 0) sample = (int16_t)(-sample);
+    if (sign != 0) sample = -sample;
     if (sample > CLIP) sample = CLIP;
     sample = (int16_t)(sample + BIAS);
 
@@ -89,11 +89,13 @@ static int16_t ASULawToLinear(uint8_t ulaw) {
                         type:(ASVoBLEMessageType)type
                    messageID:(uint16_t)messageID
                   chunkLimit:(NSUInteger)chunkLimit {
-    if (chunkLimit < 12) chunkLimit = 20;
+    if (!payload || payload.length > 4096 || chunkLimit <= 8 ||
+        (type != ASVoBLEMessageTypePairing && type != ASVoBLEMessageTypeControl)) return nil;
+    chunkLimit = MIN(chunkLimit, 512U);
     NSUInteger maxPayloadPerFrag = chunkLimit - 8;
     NSUInteger totalLen = payload.length;
     NSUInteger fragCount = totalLen == 0 ? 1 : (totalLen + maxPayloadPerFrag - 1) / maxPayloadPerFrag;
-    if (fragCount > 255) return nil;
+    if (fragCount > 64) return nil;
 
     NSMutableArray *result = [NSMutableArray arrayWithCapacity:fragCount];
     for (NSUInteger i = 0; i < fragCount; i++) {
@@ -119,6 +121,8 @@ static int16_t ASULawToLinear(uint8_t ulaw) {
                                     iphonePublic:(NSData *)iphonePublic
                                     androidNonce:(NSData *)androidNonce
                                      iphoneNonce:(NSData *)iphoneNonce {
+    if (!androidIdentity.length || [androidIdentity lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > UINT16_MAX ||
+        androidPublic.length != 32 || iphonePublic.length != 32 || androidNonce.length != 32 || iphoneNonce.length != 32) return nil;
     NSMutableData *buf = [NSMutableData data];
     uint8_t versionByte = 0x01;
     ASAppendLenPrefixed(buf, [NSData dataWithBytes:&versionByte length:1]);
@@ -132,6 +136,7 @@ static int16_t ASULawToLinear(uint8_t ulaw) {
 
 + (NSData *)derivePairingKeyWithSharedSecret:(NSData *)sharedSecret
                                   transcript:(NSData *)transcript {
+    if (sharedSecret.length != 32 || !transcript.length) return nil;
     NSData *salt = [ASCrypto sha256:transcript];
     NSData *info = [@"AirSIM/VoBLE/v1/pairing" dataUsingEncoding:NSUTF8StringEncoding];
     return [ASCrypto hkdfSHA256WithIKM:sharedSecret salt:salt info:info length:32];
@@ -140,10 +145,11 @@ static int16_t ASULawToLinear(uint8_t ulaw) {
 + (NSString *)deriveSASWithPairingKey:(NSData *)pairingKey
                            transcript:(NSData *)transcript {
     NSMutableData *msg = [NSMutableData data];
+    if (pairingKey.length != 32 || !transcript.length) return nil;
     [msg appendData:[@"AirSIM/VoBLE/v1/sas" dataUsingEncoding:NSUTF8StringEncoding]];
     [msg appendData:transcript];
     NSData *digest = [ASCrypto hmacSHA256:msg key:pairingKey];
-    if (digest.length < 4) return @"000000";
+    if (digest.length < 4) return nil;
     uint32_t v = ASReadU32BE((const uint8_t *)digest.bytes);
     return [NSString stringWithFormat:@"%06u", (unsigned int)(v % 1000000U)];
 }
@@ -151,6 +157,7 @@ static int16_t ASULawToLinear(uint8_t ulaw) {
 + (NSData *)deriveReconnectTagWithPairingKey:(NSData *)pairingKey
                                   transcript:(NSData *)transcript {
     NSMutableData *msg = [NSMutableData data];
+    if (pairingKey.length != 32 || !transcript.length) return nil;
     [msg appendData:[@"AirSIM/VoBLE/v1/reconnect" dataUsingEncoding:NSUTF8StringEncoding]];
     [msg appendData:transcript];
     NSData *digest = [ASCrypto hmacSHA256:msg key:pairingKey];
@@ -160,6 +167,7 @@ static int16_t ASULawToLinear(uint8_t ulaw) {
 + (NSData *)deriveConfirmationTagWithPairingKey:(NSData *)pairingKey
                                     challengeID:(NSString *)challengeID {
     NSMutableData *msg = [NSMutableData data];
+    if (pairingKey.length != 32 || !challengeID.length) return nil;
     [msg appendData:[@"AirSIM/VoBLE/v1/ready" dataUsingEncoding:NSUTF8StringEncoding]];
     [msg appendData:[challengeID dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data]];
     NSData *digest = [ASCrypto hmacSHA256:msg key:pairingKey];
@@ -170,6 +178,9 @@ static int16_t ASULawToLinear(uint8_t ulaw) {
                                               sessionID:(NSString *)sessionID
                                                  callID:(NSString *)callID
                                              generation:(uint64_t)generation {
+    if (pairingKey.length != 32 || !sessionID.length || !callID ||
+        [sessionID lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > UINT16_MAX ||
+        [callID lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > UINT16_MAX) return nil;
     NSMutableData *ctx = [NSMutableData data];
     ASAppendLenPrefixed(ctx, [sessionID dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data]);
     ASAppendLenPrefixed(ctx, [callID dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data]);
@@ -204,7 +215,10 @@ static int16_t ASULawToLinear(uint8_t ulaw) {
     NSData *cmdData = [command dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
     NSData *callData = [callID dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
     NSData *bodyData = payloadDict ? [NSJSONSerialization dataWithJSONObject:payloadDict options:0 error:nil] : [NSData data];
-    if (!bodyData) bodyData = [NSData data];
+    if (controlKey.length != 32 || !sessData.length || !cmdData.length || nonce.length != 12 ||
+        sessData.length > 255 || cmdData.length > 255 || callData.length > 255 || !bodyData ||
+        34 + sessData.length + cmdData.length + callData.length + nonce.length + bodyData.length > 4096 ||
+        ![payloadDict[@"timestamp_ms"] isEqual:@(timestampMs)] || !timestampMs) return nil;
 
     NSMutableData *env = [NSMutableData data];
     uint8_t prefix[4] = { 0xC3, 0x7E, 1, 2 };
@@ -232,16 +246,27 @@ static int16_t ASULawToLinear(uint8_t ulaw) {
     [authMsg appendData:env];
 
     NSData *mac = [ASCrypto hmacSHA256:authMsg key:controlKey];
-    NSData *tag = mac.length >= 16 ? [mac subdataWithRange:NSMakeRange(0, 16)] : [NSMutableData dataWithLength:16];
+    if (mac.length < 16) return nil;
+    NSData *tag = [mac subdataWithRange:NSMakeRange(0, 16)];
     [env appendData:tag];
     return env;
 }
 
 + (ASVoBLEControlEnvelope *)decodeControlEnvelope:(NSData *)data
                                        controlKey:(NSData *)controlKey {
-    if (data.length < 18 + 16) return nil;
+    return [self decodePacket:data controlKey:controlKey pairingKey:nil expectedSession:nil];
+}
+
++ (ASVoBLEControlEnvelope *)decodeControlEnvelope:(NSData *)data pairingKey:(NSData *)pairingKey sessionID:(NSString *)sessionID {
+    if (pairingKey.length != 32 || !sessionID.length) return nil;
+    return [self decodePacket:data controlKey:nil pairingKey:pairingKey expectedSession:sessionID];
+}
+
++ (ASVoBLEControlEnvelope *)decodePacket:(NSData *)data controlKey:(NSData *)controlKey
+                             pairingKey:(NSData *)pairingKey expectedSession:(NSString *)expectedSession {
+    if (data.length < 18 + 16 || data.length > 4096) return nil;
     const uint8_t *p = (const uint8_t *)data.bytes;
-    if (p[0] != 0xC3 || p[1] != 0x7E || p[2] != 1) return nil;
+    if (p[0] != 0xC3 || p[1] != 0x7E || p[2] != 1 || p[3] != 2) return nil;
 
     uint64_t generation = ASReadU64BE(p + 4);
     NSUInteger sessLen = p[12];
@@ -251,7 +276,7 @@ static int16_t ASULawToLinear(uint8_t ulaw) {
     NSUInteger bodyLen = ASReadU16BE(p + 16);
 
     NSUInteger expected = 18 + sessLen + nonceLen + cmdLen + callLen + bodyLen + 16;
-    if (data.length < expected) return nil;
+    if (data.length != expected || !sessLen || !cmdLen || nonceLen != 12 || !bodyLen || generation > INT64_MAX) return nil;
 
     NSUInteger offset = 18;
     NSString *sessionID = [[NSString alloc] initWithBytes:p + offset length:sessLen encoding:NSUTF8StringEncoding] ?: @"";
@@ -260,7 +285,13 @@ static int16_t ASULawToLinear(uint8_t ulaw) {
     offset += nonceLen;
     NSString *cmd = [[NSString alloc] initWithBytes:p + offset length:cmdLen encoding:NSUTF8StringEncoding] ?: @"";
     offset += cmdLen;
-    NSString *callID = [[NSString alloc] initWithBytes:p + offset length:callLen encoding:NSUTF8StringEncoding] ?: @"";
+    NSString *callID = [[NSString alloc] initWithBytes:p + offset length:callLen encoding:NSUTF8StringEncoding];
+    if (!callID || !sessionID.length || !cmd.length) return nil;
+    if (expectedSession) {
+        if (![sessionID isEqual:expectedSession]) return nil;
+        controlKey = [self deriveSessionKeysWithPairingKey:pairingKey sessionID:sessionID callID:callID generation:generation].controlKey;
+    }
+    if (controlKey.length != 32) return nil;
     offset += callLen;
     NSData *payload = [NSData dataWithBytes:p + offset length:bodyLen];
     offset += bodyLen;
@@ -275,11 +306,10 @@ static int16_t ASULawToLinear(uint8_t ulaw) {
     env.payload = payload;
     env.tag = tag;
 
-    if (controlKey.length == 32) {
-        NSDictionary *json = payload.length > 0 ? [NSJSONSerialization JSONObjectWithData:payload options:0 error:nil] : nil;
-        if (![json isKindOfClass:[NSDictionary class]] || ![json[@"timestamp_ms"] respondsToSelector:@selector(unsignedLongLongValue)]) {
-            return env;
-        }
+    {
+        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:payload options:0 error:nil];
+        if (![json isKindOfClass:[NSDictionary class]] || ![json[@"timestamp_ms"] isKindOfClass:[NSNumber class]] ||
+            [json[@"timestamp_ms"] longLongValue] <= 0) return nil;
         uint64_t timestampMs = [json[@"timestamp_ms"] unsignedLongLongValue];
         NSData *unsignedEnv = [data subdataWithRange:NSMakeRange(0, data.length - 16)];
         NSMutableData *authMsg = [NSMutableData data];
@@ -323,7 +353,8 @@ static int16_t ASULawToLinear(uint8_t ulaw) {
                                timestamp:(uint32_t)timestamp
                                 mediaKey:(NSData *)mediaKey
                               chunkLimit:(NSUInteger)chunkLimit {
-    if (pcm320.length == 0 || mediaKey.length != 32) return nil;
+    if (pcm320.length != 320 || mediaKey.length != 32 || chunkLimit <= 18 ||
+        (direction != ASVoBLEAudioDirectionUplink && direction != ASVoBLEAudioDirectionDownlink)) return nil;
     NSData *ulaw = [self encodePCMS16LEToULaw:pcm320];
 
     // nonce (12B): [direction, streamID, 0, 0, BE_u32(ts), BE_u32(seq)]
@@ -348,10 +379,9 @@ static int16_t ASULawToLinear(uint8_t ulaw) {
     [body appendData:cipher];
     [body appendData:tag];
 
-    if (chunkLimit < 24) chunkLimit = 180;
-    NSUInteger maxChunk = chunkLimit - 18;
+    NSUInteger maxChunk = MIN(255U, chunkLimit - 18);
     NSUInteger fragCount = (body.length + maxChunk - 1) / maxChunk;
-    if (fragCount > 255) return nil;
+    if (fragCount > 64) return nil;
 
     NSMutableArray *frags = [NSMutableArray arrayWithCapacity:fragCount];
     for (NSUInteger i = 0; i < fragCount; i++) {
@@ -372,10 +402,43 @@ static int16_t ASULawToLinear(uint8_t ulaw) {
 
 @end
 
+// A conflicting duplicate invalidates the whole partial message. Keep the first
+// deadline even when a peer repeatedly sends the same fragment.
+static NSData *ASCollect(NSMutableDictionary *buckets, NSNumber *key, NSNumber *metadata,
+                         unsigned index, unsigned count, NSData *chunk, NSUInteger limit, double ttl) {
+    if (!count || count > 64 || index >= count || chunk.length > limit) return nil;
+    double now = [NSProcessInfo processInfo].systemUptime;
+    for (NSNumber *existing in buckets.allKeys) {
+        if (now - [buckets[existing][@"time"] doubleValue] > ttl) [buckets removeObjectForKey:existing];
+    }
+    NSMutableDictionary *bucket = buckets[key];
+    if (!bucket) {
+        if (buckets.count >= 16) return nil;
+        bucket = [@{@"time":@(now), @"meta":metadata, @"count":@(count), @"size":@0,
+                    @"parts":[NSMutableDictionary dictionary]} mutableCopy];
+        buckets[key] = bucket;
+    }
+    NSMutableDictionary *parts = bucket[@"parts"];
+    NSData *prior = parts[@(index)];
+    NSUInteger size = [bucket[@"size"] unsignedIntegerValue] + (prior ? 0 : chunk.length);
+    if (size > limit || ![bucket[@"meta"] isEqual:metadata] || [bucket[@"count"] unsignedIntValue] != count ||
+        (prior && ![prior isEqual:chunk])) {
+        [buckets removeObjectForKey:key];
+        return nil;
+    }
+    parts[@(index)] = chunk;
+    bucket[@"size"] = @(size);
+    if (parts.count != count) return nil;
+    NSMutableData *result = [NSMutableData dataWithCapacity:size];
+    for (unsigned i = 0; i < count; ++i) [result appendData:parts[@(i)]];
+    [buckets removeObjectForKey:key];
+    return result;
+}
+
 #pragma mark - ASVoBLEMessageReassembler
 
 @interface ASVoBLEMessageReassembler () {
-    NSMutableDictionary *_buckets; // @(msgID) -> @{@"type":..., @"count":..., @"frags":@{}}
+    NSMutableDictionary *_buckets;
 }
 @end
 
@@ -402,43 +465,11 @@ static int16_t ASULawToLinear(uint8_t ulaw) {
     uint16_t msgID = ASReadU16BE(p + 4);
     uint8_t fragIdx = p[6];
     uint8_t fragCount = p[7];
-    if (fragCount == 0 || fragIdx >= fragCount) return nil;
-
+    if (fragment.length > 512 || (type != ASVoBLEMessageTypePairing && type != ASVoBLEMessageTypeControl)) return nil;
     NSData *chunk = [fragment subdataWithRange:NSMakeRange(8, fragment.length - 8)];
-    if (fragCount == 1) {
-        if (outType) *outType = type;
-        return chunk;
-    }
-
-    NSNumber *key = @(msgID);
-    NSMutableDictionary *bucket = _buckets[key];
-    if (!bucket || [bucket[@"count"] unsignedIntValue] != fragCount) {
-        bucket = [NSMutableDictionary dictionaryWithObjectsAndKeys:
-                  @(type), @"type",
-                  @(fragCount), @"count",
-                  [NSMutableDictionary dictionary], @"frags",
-                  nil];
-        _buckets[key] = bucket;
-    }
-    NSMutableDictionary *frags = bucket[@"frags"];
-    frags[@(fragIdx)] = chunk;
-
-    if (frags.count == fragCount) {
-        NSMutableData *assembled = [NSMutableData data];
-        for (NSUInteger i = 0; i < fragCount; i++) {
-            NSData *c = frags[@(i)];
-            if (!c) return nil;
-            [assembled appendData:c];
-            if (assembled.length > 4096) {
-                [_buckets removeObjectForKey:key];
-                return nil;
-            }
-        }
-        [_buckets removeObjectForKey:key];
-        if (outType) *outType = type;
-        return assembled;
-    }
-    return nil;
+    NSData *message = ASCollect(_buckets, @((type << 16) | msgID), @(type), fragIdx, fragCount, chunk, 4096, 2.0);
+    if (message && outType) *outType = type;
+    return message;
 }
 
 @end
@@ -447,6 +478,7 @@ static int16_t ASULawToLinear(uint8_t ulaw) {
 
 @interface ASVoBLEAudioReassembler () {
     NSMutableDictionary *_buckets;
+    uint64_t _nextSequence;
 }
 @end
 
@@ -462,6 +494,7 @@ static int16_t ASULawToLinear(uint8_t ulaw) {
 
 - (void)reset {
     [_buckets removeAllObjects];
+    _nextSequence = 0;
 }
 
 - (NSData *)ingestAudioFragment:(NSData *)fragment mediaKey:(NSData *)mediaKey {
@@ -476,38 +509,11 @@ static int16_t ASULawToLinear(uint8_t ulaw) {
     uint8_t fragIdx = p[15];
     uint8_t fragCount = p[16];
     uint8_t chunkLen = p[17];
-    if (fragCount == 0 || fragIdx >= fragCount || fragment.length < (NSUInteger)(18 + chunkLen)) return nil;
-
+    if (p[3] != 1 || codec != 1 || streamID != 1 || seq < _nextSequence ||
+        !chunkLen || fragment.length != (NSUInteger)(18 + chunkLen)) return nil;
     NSData *chunk = [fragment subdataWithRange:NSMakeRange(18, chunkLen)];
-    NSData *body = nil;
-    if (fragCount == 1) {
-        body = chunk;
-    } else {
-        NSNumber *key = @(seq);
-        NSMutableDictionary *bucket = _buckets[key];
-        if (!bucket) {
-            if (_buckets.count > 16) [_buckets removeAllObjects];
-            bucket = [NSMutableDictionary dictionaryWithObjectsAndKeys:
-                      @(fragCount), @"count",
-                      [NSMutableDictionary dictionary], @"frags",
-                      nil];
-            _buckets[key] = bucket;
-        }
-        NSMutableDictionary *frags = bucket[@"frags"];
-        frags[@(fragIdx)] = chunk;
-        if (frags.count < fragCount) return nil;
-
-        NSMutableData *assembled = [NSMutableData data];
-        for (NSUInteger i = 0; i < fragCount; i++) {
-            NSData *c = frags[@(i)];
-            if (!c) return nil;
-            [assembled appendData:c];
-        }
-        [_buckets removeObjectForKey:key];
-        body = assembled;
-    }
-
-    if (body.length <= 16) return nil;
+    NSData *body = ASCollect(_buckets, @(seq), @(((uint64_t)ts << 8) | p[4]), fragIdx, fragCount, chunk, 176, 0.2);
+    if (body.length != 176) return nil;
     NSData *cipher = [body subdataWithRange:NSMakeRange(0, body.length - 16)];
     NSData *tag = [body subdataWithRange:NSMakeRange(body.length - 16, 16)];
 
@@ -524,11 +530,9 @@ static int16_t ASULawToLinear(uint8_t ulaw) {
     ASAppendU32BE(aad, ts);
 
     NSData *plain = [ASCrypto aes256GCMOpenCiphertext:cipher key:mediaKey nonce:nonce aad:aad tag:tag];
-    if (!plain) return nil;
-    if (codec == 1) {
-        return [ASVoBLEProtocol decodeULawToPCMS16LE:plain];
-    }
-    return plain;
+    if (plain.length != 160) return nil;
+    _nextSequence = (uint64_t)seq + 1;
+    return [ASVoBLEProtocol decodeULawToPCMS16LE:plain];
 }
 
 @end

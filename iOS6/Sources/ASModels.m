@@ -79,9 +79,9 @@ NSString *ASActiveTransportTitle(ASActiveTransport transport) {
     slot.slotID = [json[@"id"] isKindOfClass:[NSString class]] ? json[@"id"] : @"";
     slot.label = [json[@"label"] isKindOfClass:[NSString class]] ? json[@"label"] : @"SIM";
     slot.number = [json[@"number"] isKindOfClass:[NSString class]] ? json[@"number"] : nil;
-    slot.isDefault = [json[@"default"] boolValue];
-    slot.isDefaultVoice = [json[@"is_default_voice"] boolValue];
-    slot.isDefaultSMS = [json[@"is_default_sms"] boolValue];
+    slot.isDefault = [json[@"default"] isEqual:@YES];
+    slot.isDefaultVoice = [json[@"is_default_voice"] isEqual:@YES];
+    slot.isDefaultSMS = [json[@"is_default_sms"] isEqual:@YES];
     return slot.slotID.length > 0 ? slot : nil;
 }
 
@@ -122,6 +122,7 @@ NSString *ASActiveTransportTitle(ASActiveTransport transport) {
 - (BOOL)isTerminal {
     return self.endedAt != nil ||
            [self.state isEqualToString:@"ended"] ||
+           [self.state isEqualToString:@"end"] || [self.state isEqualToString:@"rejected"] ||
            [self.state isEqualToString:@"failed"];
 }
 
@@ -165,7 +166,8 @@ NSString *ASActiveTransportTitle(ASActiveTransport transport) {
     r.direction = [json[@"direction"] isKindOfClass:[NSString class]] ? json[@"direction"] : @"incoming";
     r.state = [json[@"state"] isKindOfClass:[NSString class]] ? json[@"state"] : @"ended";
     r.number = [json[@"number"] isKindOfClass:[NSString class]] ? json[@"number"] : @"未知号码";
-    r.missed = [json[@"missed"] boolValue];
+    if ([r.state isEqual:@"ringing"] && [r.direction isEqual:@"incoming"]) r.state = @"incoming";
+    r.missed = [json[@"missed"] isEqual:@YES];
     r.startedAt = [ASDateParser dateFromISO8601:json[@"started_at"]] ?: [NSDate date];
     if ([json[@"ended_at"] isKindOfClass:[NSString class]]) {
         r.endedAt = [ASDateParser dateFromISO8601:json[@"ended_at"]];

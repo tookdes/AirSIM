@@ -6,6 +6,24 @@
 #import "ASCloudRelayClient.h"
 #import "ASVoWLANAuth.h"
 
+static void ASPrepareInput(UITextField *field) {
+    field.contentVerticalAlignment = UIControlContentVerticalAlignmentCenter;
+    UIToolbar *bar = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 320, 44)];
+    bar.items = @[[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:NULL],
+                  [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:field action:@selector(resignFirstResponder)]];
+    field.inputAccessoryView = bar;
+    [field addTarget:field action:@selector(resignFirstResponder) forControlEvents:UIControlEventEditingDidEndOnExit];
+}
+
+static BOOL ASParsePort(NSString *text, uint16_t fallback, uint16_t *port) {
+    NSString *s = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!s.length) { *port = fallback; return YES; }
+    NSInteger n = s.integerValue;
+    if (n < 1 || n > 65535 || ![s isEqual:@(n).stringValue]) return NO;
+    *port = (uint16_t)n;
+    return YES;
+}
+
 #pragma mark - ASSettingsViewController
 
 @interface ASSettingsViewController () <UIActionSheetDelegate> {
@@ -139,7 +157,8 @@
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
         } else {
             cell.textLabel.text = @"AirSIM iOS 6 (ARMv7)";
-            cell.detailTextLabel.text = @"v1.0 · mbedTLS 2.28.9";
+            NSString *version = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"v%@ · mbedTLS 2.28.9", version];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
         }
     }
@@ -191,8 +210,13 @@
         NSArray *devs = [[ASLocalHistoryStore sharedStore] pairedDevices];
         if ((NSUInteger)indexPath.row < devs.count) {
             ASPairedDevice *d = devs[(NSUInteger)indexPath.row];
+            if ([ASAppController sharedController].activeCall || ![[ASLocalHistoryStore sharedStore] removePairedDevice:d.agentID]) {
+                [[[UIAlertView alloc] initWithTitle:@"未移除设备" message:@"请先结束通话，并确认本机存储可写。"
+                    delegate:nil cancelButtonTitle:@"确定" otherButtonTitles:nil] show];
+                [self reloadTable];
+                return;
+            }
             [ASVoWLANAuth removeCredentialForAgentID:d.agentID];
-            [[ASLocalHistoryStore sharedStore] removePairedDevice:d.agentID];
             [[ASAppController sharedController] refreshNow];
             [self reloadTable];
         }
@@ -224,6 +248,7 @@
     UISwitch *_tlsSwitch;
     UISwitch *_localOnlySwitch;
     UILabel *_logLabel;
+    BOOL _pairing;
 }
 @end
 
@@ -297,10 +322,11 @@
     UILabel *locLbl = [[UILabel alloc] initWithFrame:CGRectMake(12, y, 180, 27)];
     locLbl.backgroundColor = [UIColor whiteColor];
     locLbl.font = [UIFont systemFontOfSize:14];
-    locLbl.text = @"仅本地模式 (不发云凭据)";
+    locLbl.text = @"仅本地（无 APNs 注册）";
     [_scrollView addSubview:locLbl];
     _localOnlySwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
     _localOnlySwitch.on = YES;
+    _localOnlySwitch.enabled = NO;
     _localOnlySwitch.frame = CGRectMake(w - 12 - _localOnlySwitch.bounds.size.width, y, _localOnlySwitch.bounds.size.width, _localOnlySwitch.bounds.size.height);
     [_scrollView addSubview:_localOnlySwitch];
     y += 40;
@@ -317,7 +343,7 @@
     _logLabel.numberOfLines = 0;
     _logLabel.font = [UIFont systemFontOfSize:12];
     _logLabel.textColor = [UIColor darkGrayColor];
-    _logLabel.text = @"请在安卓端打开“配对新 iPhone”页面，选择上方发现的设备或手动输入地址。";
+    _logLabel.text = @"在安卓端打开配对窗口，选择发现的设备或手动输入地址。仅本地配对会更新安卓端的配对配置。";
     [_scrollView addSubview:_logLabel];
     y += 72;
 
@@ -325,11 +351,30 @@
 
     _client = [[ASSamsungPairingClient alloc] init];
     _client.delegate = self;
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    _candidates = @[];
+    [_bonjourTable reloadData];
     [_client startBonjourDiscovery];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(keyboardChanged:) name:UIKeyboardWillShowNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(keyboardChanged:) name:UIKeyboardWillHideNotification object:nil];
+}
+
+- (void)keyboardChanged:(NSNotification *)note {
+    CGRect keyboard = [self.view convertRect:[note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue] fromView:nil];
+    CGFloat height = [note.name isEqual:UIKeyboardWillHideNotification] ? 0 : CGRectGetHeight(CGRectIntersection(self.view.bounds, keyboard));
+    _scrollView.contentInset = _scrollView.scrollIndicatorInsets = UIEdgeInsetsMake(0, 0, height, 0);
+    for (UIView *field in _scrollView.subviews) {
+        if (field.isFirstResponder) [_scrollView scrollRectToVisible:CGRectInset(field.frame, 0, -6) animated:YES];
+    }
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    [self.view endEditing:YES];
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
     [_client stopBonjourDiscovery];
 }
 
@@ -343,6 +388,7 @@
 
 - (UITextField *)makeTextField:(NSString *)placeholder y:(CGFloat)y width:(CGFloat)w {
     UITextField *tf = [[UITextField alloc] initWithFrame:CGRectMake(12, y, w - 24, 32)];
+    ASPrepareInput(tf);
     tf.borderStyle = UITextBorderStyleRoundedRect;
     tf.placeholder = placeholder;
     tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
@@ -381,7 +427,8 @@
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (_candidates.count == 0) return;
+    if (_pairing || (NSUInteger)indexPath.row >= _candidates.count) return;
+    [self.view endEditing:YES];
     _selectedCandidate = _candidates[(NSUInteger)indexPath.row];
     UIAlertView *av = [[UIAlertView alloc] initWithTitle:_selectedCandidate.name
                                                  message:@"请输入安卓端显示的 6 位配对验证码："
@@ -394,10 +441,12 @@
 }
 
 - (void)alertView:(UIAlertView *)alertView clickedButtonAtIndex:(NSInteger)buttonIndex {
-    if (buttonIndex == alertView.cancelButtonIndex || !_selectedCandidate) return;
+    if (_pairing || buttonIndex == alertView.cancelButtonIndex || !_selectedCandidate) return;
+    _pairing = YES;
     NSString *code = [[alertView textFieldAtIndex:0].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     _logLabel.text = @"正在进行 X25519 + AES-GCM 加密配对…";
     [_client pairWithCandidate:_selectedCandidate code:code localOnly:_localOnlySwitch.isOn completion:^(ASPairedDevice *device, NSString *message, NSError *error) {
+        _pairing = NO;
         (void)device;
         if (error) {
             _logLabel.text = [NSString stringWithFormat:@"配对失败: %@", error.localizedDescription];
@@ -411,22 +460,29 @@
 - (void)onManualPair {
     [self.view endEditing:YES];
     NSString *host = [_hostField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    uint16_t port = (uint16_t)[_portField.text integerValue];
-    if (port == 0) port = _tlsSwitch.isOn ? 443 : 18777;
+    if (_pairing) return;
+    uint16_t port = 0, control = 0, pcm = 0;
+    if (!ASParsePort(_portField.text, _tlsSwitch.isOn ? 443 : 18777, &port) ||
+        (_tlsSwitch.isOn && (!ASParsePort(_ctrlPortField.text, 0, &control) || !ASParsePort(_pcmPortField.text, 0, &pcm)))) {
+        _logLabel.text = @"端口必须是 1 至 65535 之间的整数。";
+        return;
+    }
     NSString *code = [_codeField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (host.length == 0 || code.length == 0) {
         _logLabel.text = @"请填写 IP/域名 与 6 位验证码。";
         return;
     }
+    _pairing = YES;
     _logLabel.text = @"正在连接并执行加密配对…";
     [_client pairManuallyWithHost:host
                              port:port
                            useTLS:_tlsSwitch.isOn
-                remoteControlPort:(uint16_t)[_ctrlPortField.text integerValue]
-                    remotePCMPort:(uint16_t)[_pcmPortField.text integerValue]
+                remoteControlPort:control
+                    remotePCMPort:pcm
                              code:code
                         localOnly:_localOnlySwitch.isOn
                        completion:^(ASPairedDevice *device, NSString *message, NSError *error) {
+                           _pairing = NO;
                            (void)device;
                            if (error) {
                                _logLabel.text = [NSString stringWithFormat:@"配对失败: %@", error.localizedDescription];
@@ -443,6 +499,8 @@
 
 @interface ASVoBLEPairingViewController () <ASVoBLEControllerDelegate, UIAlertViewDelegate> {
     NSArray *_peripherals;
+    UIAlertView *_sasAlert;
+    NSString *_displayedCode;
 }
 @end
 
@@ -468,7 +526,7 @@
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    [ASVoBLEController sharedController].delegate = self;
+    [ASVoBLEController sharedController].pairingDelegate = self;
     _peripherals = [ASVoBLEController sharedController].discoveredPeripherals;
     [self.tableView reloadData];
 }
@@ -476,7 +534,11 @@
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     [[ASVoBLEController sharedController] stopScanning];
-    [ASVoBLEController sharedController].delegate = (id<ASVoBLEControllerDelegate>)[ASAppController sharedController];
+    [ASVoBLEController sharedController].pairingDelegate = nil;
+    _sasAlert.delegate = nil;
+    [_sasAlert dismissWithClickedButtonIndex:_sasAlert.cancelButtonIndex animated:NO];
+    _sasAlert = nil;
+    _displayedCode = nil;
 }
 
 - (void)onScan {
@@ -502,14 +564,23 @@
                                                 delegate:self
                                        cancelButtonTitle:@"取消"
                                        otherButtonTitles:@"一致，确认配对", nil];
+    _sasAlert.delegate = nil;
+    [_sasAlert dismissWithClickedButtonIndex:_sasAlert.cancelButtonIndex animated:NO];
+    _displayedCode = sasCode;
+    _sasAlert = av;
     [av show];
 }
 
 - (void)alertView:(UIAlertView *)alertView clickedButtonAtIndex:(NSInteger)buttonIndex {
+    if (alertView != _sasAlert) return;
+    NSString *code = _displayedCode;
+    _sasAlert = nil;
+    _displayedCode = nil;
+    if (!code || [ASVoBLEController sharedController].pendingSASCode != code) return;
     if (buttonIndex == alertView.cancelButtonIndex) {
         [[ASVoBLEController sharedController] disconnect];
     } else {
-        [[ASVoBLEController sharedController] confirmPairingSAS];
+        [[ASVoBLEController sharedController] confirmPairingSASCode:code];
     }
 }
 
@@ -592,6 +663,7 @@
     [self.view addSubview:lbl];
 
     _urlField = [[UITextField alloc] initWithFrame:CGRectMake(12, 38, w - 24, 34)];
+    ASPrepareInput(_urlField);
     _urlField.borderStyle = UITextBorderStyleRoundedRect;
     _urlField.placeholder = @"输入 HTTPS 云中继地址";
     _urlField.autocapitalizationType = UITextAutocapitalizationTypeNone;
@@ -620,14 +692,22 @@
     _logView.font = [UIFont fontWithName:@"Courier" size:12] ?: [UIFont systemFontOfSize:12];
     _logView.layer.borderColor = [UIColor lightGrayColor].CGColor;
     _logView.layer.borderWidth = 1.0f;
-    _logView.text = [NSString stringWithFormat:@"Device ID:\n%@\n\n点击“运行 6 步自检”测试 mbedTLS 1.2 握手、设备注册与状态接口。",
-                     [ASCloudRelayClient sharedClient].deviceID];
+    _logView.text = [NSString stringWithFormat:@"Device ID:\n%@\n\n自检只读取中继状态。iOS 6 客户端没有 APNs token，无法向标准中继新注册设备。",
+                     [ASCloudRelayClient sharedClient].deviceID ?: @"未配置"];
     [self.view addSubview:_logView];
 }
 
 - (void)onSave {
     [self.view endEditing:YES];
     NSString *url = [_urlField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    while ([url hasSuffix:@"/"]) url = [url substringToIndex:url.length - 1];
+    _urlField.text = url;
+    NSURL *relay = [NSURL URLWithString:url];
+    if (url.length && (![[relay.scheme lowercaseString] isEqual:@"https"] || !relay.host.length || relay.user || relay.password || relay.query || relay.fragment || relay.path.length ||
+                       (relay.port && (relay.port.integerValue <= 0 || relay.port.integerValue > 65535)))) {
+        _logView.text = @"请输入有效的 HTTPS 中继地址，不要包含用户名、密码或查询参数。";
+        return;
+    }
     [[ASLocalHistoryStore sharedStore] setRelayURL:url];
     [[ASCloudRelayClient sharedClient] refreshStatusNow];
     _logView.text = [NSString stringWithFormat:@"已保存中继地址:\n%@\n正在刷新云中继状态…", url];
@@ -635,6 +715,7 @@
 
 - (void)onSelfTest {
     [self onSave];
+    if (![[ASLocalHistoryStore sharedStore].relayURL isEqual:[_urlField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]]) return;
     _logView.text = @"正在执行 6 步云中继自检…";
     [[ASCloudRelayClient sharedClient] runSelfTestWithCompletion:^(NSString *report) {
         _logView.text = report ?: @"自检完成";
