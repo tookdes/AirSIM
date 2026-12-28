@@ -58,6 +58,30 @@ Item {
             }
         }
 
+        AbstractButton {
+            objectName: "dialSimButton"
+            anchors.horizontalCenter: parent.horizontalCenter
+            width: Math.min(parent.width, units.gu(30))
+            height: visible ? units.gu(4) : 0
+            visible: !!(pad.appRoot && pad.appRoot.simSlots && pad.appRoot.simSlots.length > 1)
+            onClicked: pad.appRoot.selectedDialSimId = pad.appRoot.nextSimId(pad.appRoot.selectedDialSimId)
+            Rectangle {
+                anchors.fill: parent
+                radius: height / 2
+                color: "#151f27"
+                Label {
+                    anchors.centerIn: parent
+                    width: parent.width - units.gu(2)
+                    horizontalAlignment: Text.AlignHCenter
+                    elide: Text.ElideRight
+                    color: "#22b8cf"
+                    font.pixelSize: FontUtils.sizeToPixels("small")
+                    text: T.tr(pad.appRoot, "拨号卡") + ": "
+                          + (pad.appRoot ? pad.appRoot.simDisplayName(pad.appRoot.selectedDialSimId) : "")
+                }
+            }
+        }
+
         Row {
             anchors.horizontalCenter: parent.horizontalCenter
             spacing: units.gu(2)
@@ -65,7 +89,7 @@ Item {
                 objectName: "dialButton"
                 width: units.gu(16)
                 height: units.gu(6)
-                onClicked: pad.appRoot.dial(pad.appRoot.dialNumber)
+                onClicked: pad.appRoot.dial(pad.appRoot.dialNumber, pad.appRoot.selectedDialSimId)
                 Rectangle {
                     anchors.fill: parent
                     radius: height / 2

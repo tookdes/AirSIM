@@ -7,6 +7,16 @@ Page {
     id: page
     objectName: "composePage"
     property var appRoot
+    property string selectedSimId: ""
+
+    Connections {
+        target: page.appRoot
+        onSimSlotsChanged: {
+            if (page.selectedSimId && !page.appRoot.findSimSlot(page.selectedSimId)) {
+                page.selectedSimId = ""
+            }
+        }
+    }
 
     header: PageHeader {
         id: header
@@ -42,6 +52,28 @@ Page {
             text: page.appRoot ? page.appRoot.composeBody : ""
         }
         AbstractButton {
+            objectName: "composeSimButton"
+            width: parent.width
+            height: visible ? units.gu(4.2) : 0
+            visible: !!(page.appRoot && page.appRoot.simSlots && page.appRoot.simSlots.length > 1)
+            onClicked: page.selectedSimId = page.appRoot.nextSimId(page.selectedSimId)
+            Rectangle {
+                anchors.fill: parent
+                radius: units.gu(1)
+                color: "#151f27"
+                Label {
+                    anchors.centerIn: parent
+                    width: parent.width - units.gu(2)
+                    horizontalAlignment: Text.AlignHCenter
+                    elide: Text.ElideRight
+                    color: "#22b8cf"
+                    font.pixelSize: FontUtils.sizeToPixels("small")
+                    text: T.tr(page.appRoot, "发送线路") + ": "
+                          + (page.appRoot ? page.appRoot.simDisplayName(page.selectedSimId) : "")
+                }
+            }
+        }
+        AbstractButton {
             objectName: "composeSendButton"
             width: parent.width
             height: units.gu(5)
@@ -52,7 +84,7 @@ Page {
                     if (page && page.appRoot && page.appRoot.isCurrent(page)
                             && numberField.text === number && bodyField.text === body)
                         page.appRoot.showTab("messages")
-                })
+                }, page.selectedSimId)
             }
             Rectangle {
                 anchors.fill: parent

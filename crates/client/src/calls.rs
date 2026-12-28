@@ -113,10 +113,15 @@ impl App {
     }
 
     pub fn dial(&self, number: &str) -> Result<(), String> {
+        self.dial_with_sim(number, None)
+    }
+
+    pub fn dial_with_sim(&self, number: &str, sim_account: Option<&str>) -> Result<(), String> {
         let _guard = self
             .command
             .try_lock()
             .map_err(|_| "操作正在执行，请勿重复拨号")?;
+        let sim_account = sim_account.map(str::trim).filter(|v| !v.is_empty());
         if number.is_empty() || sanitize_number(number) != number {
             return Err("请检查拨号号码".into());
         }
@@ -125,6 +130,12 @@ impl App {
             if s.call.is_some() {
                 return Err("已有通话".into());
             }
+            if let Some(id) = sim_account {
+                let matches = s.sim_slots.iter().filter(|slot| slot.id == id).count();
+                if matches != 1 {
+                    return Err("所选 SIM 卡已变化，请重新选择".into());
+                }
+            }
             (s.client.clone(), s.owned)
         };
         let ids = if self.mock {
@@ -132,7 +143,7 @@ impl App {
         } else {
             client
                 .ok_or("尚未连接安卓")?
-                .dial(number, owned)
+                .dial_with_sim(number, owned, sim_account)
                 .map_err(|e| e.to_string())?
         };
         let mut s = self.state.lock().unwrap();

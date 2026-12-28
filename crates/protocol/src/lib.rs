@@ -192,6 +192,70 @@ pub struct CallStatus {
     pub revision: Option<u64>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimSlot {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub number: String,
+    #[serde(default)]
+    pub default: bool,
+    #[serde(default = "missing_index")]
+    pub slot_index: i64,
+    #[serde(default = "missing_index")]
+    pub sub_id: i64,
+    #[serde(default)]
+    pub carrier_name: String,
+    #[serde(default)]
+    pub is_embedded: bool,
+    #[serde(default)]
+    pub is_default_voice: bool,
+    #[serde(default)]
+    pub is_default_sms: bool,
+}
+
+fn missing_index() -> i64 {
+    -1
+}
+
+impl SimSlot {
+    pub fn slot_title(&self) -> Option<String> {
+        (0..8)
+            .contains(&self.slot_index)
+            .then(|| format!("SIM {}", self.slot_index + 1))
+    }
+
+    pub fn short_label(&self) -> String {
+        if (0..8).contains(&self.slot_index) {
+            format!(
+                "{}{}",
+                if self.is_embedded { "eSIM " } else { "SIM " },
+                self.slot_index + 1
+            )
+        } else if !self.label.trim().is_empty() {
+            self.label.trim().to_string()
+        } else {
+            "SIM".to_string()
+        }
+    }
+
+    pub fn display_name(&self) -> String {
+        let label = self.label.trim();
+        let number = self.number.trim();
+        if !label.is_empty() && !number.is_empty() {
+            format!("{label} · {number}")
+        } else if !label.is_empty() {
+            label.to_string()
+        } else if !number.is_empty() {
+            format!("{} · {number}", self.short_label())
+        } else {
+            self.short_label()
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentEventStatus {
     pub revision: u64,
@@ -200,6 +264,8 @@ pub struct AgentEventStatus {
     #[serde(default)]
     pub sms_pending: i64,
     pub call: CallStatus,
+    #[serde(default)]
+    pub sim_slots: Option<Vec<SimSlot>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -216,6 +282,12 @@ pub struct SmsMessage {
     pub direction: Option<String>,
     #[serde(default, deserialize_with = "optional_slot")]
     pub sim_slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sim_sub_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sim_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sim_carrier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_agent_id: Option<String>,
 }
@@ -261,6 +333,26 @@ impl SmsMessage {
                 json!(format!("{}.{:03}", ms / 1000, ms % 1000)),
             );
         }
+        // Strip malformed optional line metadata so it cannot reject an otherwise valid SMS.
+        if fields
+            .get("sim_sub_id")
+            .and_then(Value::as_i64)
+            .filter(|v| (0..i32::MAX as i64).contains(v))
+            .is_none()
+        {
+            fields.remove("sim_sub_id");
+        }
+        for key in ["sim_number", "sim_carrier"] {
+            if fields
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .is_none()
+            {
+                fields.remove(key);
+            }
+        }
         let mut message: Self = serde_json::from_value(item).ok()?;
         message.source_agent_id = None;
         message.direction = Some("incoming".into());
@@ -303,6 +395,8 @@ pub struct HealthIdentity {
     pub canonical_call_ids: Option<bool>,
     #[serde(default)]
     pub call_scoped_pcm_version: Option<i64>,
+    #[serde(default)]
+    pub sim_slots: Option<Vec<SimSlot>>,
 }
 
 impl HealthIdentity {
@@ -530,15 +624,26 @@ impl SignedClient {
         number: &str,
         owned: bool,
     ) -> Result<Option<(String, String)>, ProtocolError> {
+        self.dial_with_sim(number, owned, None)
+    }
+
+    pub fn dial_with_sim(
+        &self,
+        number: &str,
+        owned: bool,
+        sim_account: Option<&str>,
+    ) -> Result<Option<(String, String)>, ProtocolError> {
         if owned {
             let operation_id = uuid::Uuid::new_v4().to_string().to_lowercase();
-            return self.dial_owned(number, &operation_id).map(Some);
+            return self
+                .dial_owned_with_sim(number, &operation_id, sim_account)
+                .map(Some);
         }
-        self.post_json(
-            "/api/calls/dial",
-            &json!({ "number": number }),
-            Duration::from_secs(15),
-        )?;
+        let mut body = json!({ "number": number });
+        if let Some(slot) = sim_account.map(str::trim).filter(|s| !s.is_empty()) {
+            body["sim_account"] = json!(slot);
+        }
+        self.post_json("/api/calls/dial", &body, Duration::from_secs(15))?;
         Ok(None)
     }
 
@@ -547,11 +652,23 @@ impl SignedClient {
         number: &str,
         operation_id: &str,
     ) -> Result<(String, String), ProtocolError> {
+        self.dial_owned_with_sim(number, operation_id, None)
+    }
+
+    pub fn dial_owned_with_sim(
+        &self,
+        number: &str,
+        operation_id: &str,
+        sim_account: Option<&str>,
+    ) -> Result<(String, String), ProtocolError> {
         let nonce = make_nonce()?;
-        let body = json!({
+        let mut body = json!({
             "number": number,
             "operation_id": operation_id,
         });
+        if let Some(slot) = sim_account.map(str::trim).filter(|s| !s.is_empty()) {
+            body["sim_account"] = json!(slot);
+        }
         let bytes = serde_json::to_vec(&body)?;
         let response = self.request(
             "POST",
@@ -641,11 +758,20 @@ impl SignedClient {
     }
 
     pub fn send_sms(&self, phone: &str, message: &str) -> Result<bool, ProtocolError> {
-        let value = self.post_json(
-            "/api/sms/send",
-            &json!({ "phone": phone, "message": message }),
-            Duration::from_secs(80),
-        )?;
+        self.send_sms_with_sim(phone, message, None)
+    }
+
+    pub fn send_sms_with_sim(
+        &self,
+        phone: &str,
+        message: &str,
+        sim_account: Option<&str>,
+    ) -> Result<bool, ProtocolError> {
+        let mut body = json!({ "phone": phone, "message": message });
+        if let Some(slot) = sim_account.map(str::trim).filter(|s| !s.is_empty()) {
+            body["sim_account"] = json!(slot);
+        }
+        let value = self.post_json("/api/sms/send", &body, Duration::from_secs(80))?;
         Ok(value.get("sent").and_then(|v| v.as_bool()) == Some(true))
     }
 
@@ -831,13 +957,7 @@ pub fn pair_manually(
         ],
         Duration::from_secs(25),
     )?;
-    match claim_raw.status {
-        200 => {}
-        401 => return Err(ProtocolError::msg("配对码不正确")),
-        403 => return Err(ProtocolError::msg("需要同一私网才能配对")),
-        410 => return Err(ProtocolError::msg("配对窗口已过期")),
-        other => return Err(ProtocolError::Http(other, "配对被拒绝".into())),
-    }
+    claim_status_error(claim_raw.status)?;
     let response: ClaimResponse = serde_json::from_slice(&claim_raw.body)?;
     if !response.configured {
         return Err(ProtocolError::msg("安卓未完成配对配置"));
@@ -900,6 +1020,17 @@ pub fn pair_manually(
 struct RawHttp {
     status: u16,
     body: Vec<u8>,
+}
+
+fn claim_status_error(status: u16) -> Result<(), ProtocolError> {
+    match status {
+        200 => Ok(()),
+        401 => Err(ProtocolError::msg("配对码不正确")),
+        403 => Err(ProtocolError::msg("需要同一私网才能配对")),
+        409 => Err(ProtocolError::msg("安卓正在通话中，请在挂断后重新配对")),
+        410 => Err(ProtocolError::msg("配对窗口已过期")),
+        other => Err(ProtocolError::Http(other, "配对被拒绝".into())),
+    }
 }
 
 fn http_exchange(
@@ -1159,7 +1290,55 @@ mod tests {
             source_agent_id: None,
             direction: Some("incoming".into()),
             sim_slot: None,
+            sim_sub_id: None,
+            sim_number: None,
+            sim_carrier: None,
         };
         assert_eq!(message.identity(), "delivery:abc");
+    }
+
+    #[test]
+    fn pairing_claim_status_reports_call_in_progress() {
+        assert!(claim_status_error(200).is_ok());
+        assert_eq!(
+            claim_status_error(409).unwrap_err().to_string(),
+            "安卓正在通话中，请在挂断后重新配对"
+        );
+        assert_eq!(
+            claim_status_error(410).unwrap_err().to_string(),
+            "配对窗口已过期"
+        );
+    }
+
+    #[test]
+    fn sms_wire_tolerates_malformed_line_metadata() {
+        let msg = SmsMessage::from_wire(json!({
+            "sender": "10086",
+            "content": "hello",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "sim_slot": "SIM 2",
+            "sim_sub_id": true,
+            "sim_number": 123,
+            "sim_carrier": "  "
+        }))
+        .unwrap();
+        assert_eq!(msg.sim_slot.as_deref(), Some("SIM 2"));
+        assert_eq!(msg.sim_sub_id, None);
+        assert_eq!(msg.sim_number, None);
+        assert_eq!(msg.sim_carrier, None);
+
+        let full = SmsMessage::from_wire(json!({
+            "sender": "10086",
+            "content": "hello",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "sim_slot": "SIM 1",
+            "sim_sub_id": 7,
+            "sim_number": "+86 13800138000",
+            "sim_carrier": "CMCC"
+        }))
+        .unwrap();
+        assert_eq!(full.sim_sub_id, Some(7));
+        assert_eq!(full.sim_number.as_deref(), Some("+86 13800138000"));
+        assert_eq!(full.sim_carrier.as_deref(), Some("CMCC"));
     }
 }

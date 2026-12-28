@@ -24,6 +24,8 @@ MainView {
     property string host: ""
     property int controlPort: 0
     property int pcmPort: 0
+    property var simSlots: []
+    property string selectedDialSimId: ""
     property string dialNumber: ""
     property string composeNumber: ""
     property string composeBody: ""
@@ -59,23 +61,57 @@ MainView {
         root.actionError = status === 200 ? "" : (data && data.error ? data.error.message : "操作未确认")
         root.refreshState()
     }
-    function dial(number) {
+    function dial(number, simAccount) {
         if (root.dialing || root.call) return
         root.dialing = true
         var clean = String(number || "").replace(/[ ()-]/g, "")
-        Api.post("/dial", { number: clean }, function (status, data) {
+        var payload = { number: clean }
+        if (simAccount && String(simAccount).length > 0) payload.simAccount = String(simAccount)
+        Api.post("/dial", payload, function (status, data) {
             root.dialing = false
             root.done(status, data)
         })
     }
-    function send(number, body, success) {
+    function send(number, body, success, simAccount) {
         if (root.sending) return
         root.sending = true
-        Api.post("/sms/send", { number: String(number || "").replace(/[ ()-]/g, ""), body: body }, function (status, data) {
+        var payload = { number: String(number || "").replace(/[ ()-]/g, ""), body: body }
+        if (simAccount && String(simAccount).length > 0) payload.simAccount = String(simAccount)
+        Api.post("/sms/send", payload, function (status, data) {
             root.sending = false
             root.done(status, data)
             if (status === 200) success()
         })
+    }
+    function findSimSlot(simId) {
+        if (!simId || !root.simSlots) return null
+        for (var i = 0; i < root.simSlots.length; i++) {
+            if (root.simSlots[i].id === simId) return root.simSlots[i]
+        }
+        return null
+    }
+    function simDisplayName(simId) {
+        var slot = root.findSimSlot(simId)
+        return slot ? (slot.displayName || slot.shortLabel || slot.label || "SIM")
+                    : T.tr(root, "默认 SIM 卡")
+    }
+    function nextSimId(currentId) {
+        var slots = root.simSlots || []
+        if (!slots.length) return ""
+        if (!currentId) return slots[0].id
+        for (var i = 0; i < slots.length; i++) {
+            if (slots[i].id === currentId) {
+                return (i + 1 < slots.length) ? slots[i + 1].id : ""
+            }
+        }
+        return slots[0].id
+    }
+    function suggestedSimForSender(sender) {
+        var items = root.conversations || []
+        for (var i = 0; i < items.length; i++) {
+            if (items[i].sender === sender) return items[i].suggestedSimId || ""
+        }
+        return ""
     }
     function control(action, value) {
         if (root.call) Api.post(action, {callId: root.call.id, value: value}, root.done)
@@ -143,6 +179,10 @@ MainView {
         root.recents = data.recents || []
         root.conversations = data.conversations || []
         root.sms = data.sms || []
+        root.simSlots = data.simSlots || []
+        if (root.selectedDialSimId && !root.findSimSlot(root.selectedDialSimId)) {
+            root.selectedDialSimId = ""
+        }
         if (data.seq > Api.seq) Api.seq = data.seq
         if (!root.dumpFetched) {
             root.dumpFetched = true

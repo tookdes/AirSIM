@@ -85,7 +85,11 @@ to be boolean true. An AVF `deduplicated` dial does not grant ownership.
 Recovery is bounded and requires the same V2 call identity. A
 verified pairing without ports is offline; if no previous route to this same
 phone is available, reopen the Android pairing window and pair manually once
-its gateway is ready. No Bonjour port guessing is performed.
+its gateway is ready. No Bonjour port guessing is performed. Pairing while
+Android is in a call fails cleanly with HTTP 409 without replacing credentials.
+When Android reports multiple `sim_slots`, dial and SMS requests can pass an
+explicit `sim_account`, and incoming SMS threads suggest the matching reply SIM
+when line metadata uniquely identifies it.
 
 ## Host regression checks
 

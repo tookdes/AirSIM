@@ -1,4 +1,5 @@
 use super::*;
+use airsim_protocol::SimSlot;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -135,9 +136,7 @@ impl StoreData {
                 continue;
             }
             if let Some(old) = self.sms.iter_mut().find(|old| old.identity() == key) {
-                if m.sim_slot.as_deref().unwrap_or("").is_empty() {
-                    m.sim_slot = old.sim_slot.clone();
-                }
+                fill_sms_line(&mut m, old);
                 if m.sender.is_empty() {
                     m.sender = old.sender.clone();
                 }
@@ -181,6 +180,9 @@ impl StoreData {
                     delivery_id: Some(format!("mock-{i}")),
                     direction: Some(direction.into()),
                     sim_slot: Some("SIM 1".into()),
+                    sim_sub_id: None,
+                    sim_number: None,
+                    sim_carrier: None,
                     source_agent_id: Some("mock-agent".into()),
                 },
             );
@@ -239,12 +241,232 @@ pub fn call_json(r: &CallRecord) -> Value {
         "androidId":r.android_id,"startedAt":r.started_at,"updatedAt":r.updated_at,"endedAt":r.ended_at,"terminal":r.is_terminal()})
 }
 
-pub fn sms_json(m: &SmsMessage) -> Value {
-    json!({"id":m.identity(),"sender":m.sender,"content":m.content,"timestamp":m.timestamp,"deliveryId":m.delivery_id,
-        "direction":m.direction,"outgoing":m.is_outgoing(),"simSlot":m.sim_slot})
+pub fn line_number_key(number: Option<&str>) -> Option<String> {
+    let raw = number?.trim();
+    if raw.len() > 64 {
+        return None;
+    }
+    let digits: String = raw
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '(' | ')' | '-' | '.'))
+        .collect();
+    let unsigned = digits.strip_prefix('+').unwrap_or(&digits);
+    if !(7..=20).contains(&unsigned.len()) || !unsigned.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let suffix = unsigned
+        .strip_prefix("86")
+        .or_else(|| unsigned.strip_prefix("0086"));
+    if let Some(cn) = suffix {
+        if cn.len() == 11 && cn.starts_with('1') && cn.as_bytes()[1] >= b'3' {
+            return Some(cn.to_string());
+        }
+    }
+    Some(digits)
 }
 
-pub fn group_sms(messages: &[SmsMessage]) -> Vec<Value> {
+pub fn canonical_sim_slot(slot: Option<&str>) -> Option<String> {
+    let trimmed = slot?.trim();
+    let num = trimmed.strip_prefix("SIM ")?;
+    let bytes = num.as_bytes();
+    let valid = match bytes {
+        [d] => (b'1'..=b'9').contains(d),
+        [d1, d2] => (b'1'..=b'9').contains(d1) && (b'0'..=b'9').contains(d2),
+        _ => false,
+    };
+    valid.then(|| trimmed.to_string())
+}
+
+fn line_conflicts(left: &SmsMessage, right: &SmsMessage) -> bool {
+    if let (Some(a), Some(b)) = (left.sim_sub_id, right.sim_sub_id) {
+        if a != b {
+            return true;
+        }
+    }
+    if let (Some(a), Some(b)) = (
+        line_number_key(left.sim_number.as_deref()),
+        line_number_key(right.sim_number.as_deref()),
+    ) {
+        if a != b {
+            return true;
+        }
+    }
+    if let (Some(a), Some(b)) = (
+        canonical_sim_slot(left.sim_slot.as_deref()),
+        canonical_sim_slot(right.sim_slot.as_deref()),
+    ) {
+        if a != b {
+            return true;
+        }
+    }
+    false
+}
+
+fn fill_sms_line(target: &mut SmsMessage, fallback: &SmsMessage) {
+    if line_conflicts(target, fallback) {
+        return;
+    }
+    if target
+        .sim_slot
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        target.sim_slot = fallback.sim_slot.clone();
+    }
+    if target.sim_sub_id.is_none() {
+        target.sim_sub_id = fallback.sim_sub_id;
+    }
+    if target
+        .sim_number
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        target.sim_number = fallback.sim_number.clone();
+    }
+    if target
+        .sim_carrier
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        target.sim_carrier = fallback.sim_carrier.clone();
+    }
+}
+
+pub fn sms_line_label(m: &SmsMessage) -> Option<String> {
+    let slot = m
+        .sim_slot
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let carrier = m
+        .sim_carrier
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (slot, carrier) {
+        (Some(s), Some(c)) if !s.contains(c) => Some(format!("{s} · {c}")),
+        (Some(s), _) => Some(s.to_string()),
+        (None, Some(c)) => Some(c.to_string()),
+        (None, None) => None,
+    }
+}
+
+pub fn suggest_sim_slot_id(
+    agent_id: Option<&str>,
+    sender: &str,
+    messages: &[SmsMessage],
+    slots: &[SimSlot],
+) -> Option<String> {
+    let agent_id = agent_id.map(str::trim).filter(|s| !s.is_empty())?;
+    let latest = messages
+        .iter()
+        .filter(|m| m.source_agent_id.as_deref() == Some(agent_id) && m.sender == sender)
+        .max_by(|a, b| a.timestamp.cmp(&b.timestamp))?;
+    let msg_num = line_number_key(latest.sim_number.as_deref());
+    let msg_sub = latest
+        .sim_sub_id
+        .filter(|v| (0..i32::MAX as i64).contains(v));
+    let msg_slot = canonical_sim_slot(latest.sim_slot.as_deref());
+    let candidates: Vec<&SimSlot> = slots
+        .iter()
+        .filter(|s| !s.id.trim().is_empty())
+        .collect();
+    let matches: Vec<&SimSlot> = candidates
+        .iter()
+        .copied()
+        .filter(|slot| {
+            let live_num = line_number_key(Some(&slot.number));
+            if let (Some(a), Some(b)) = (&msg_num, &live_num) {
+                if a != b {
+                    return false;
+                }
+            }
+            let live_sub = (0..i32::MAX as i64)
+                .contains(&slot.sub_id)
+                .then_some(slot.sub_id);
+            if let (Some(a), Some(b)) = (msg_sub, live_sub) {
+                if a != b {
+                    return false;
+                }
+            }
+            if msg_sub.is_some() || msg_num.is_some() {
+                return (msg_sub.is_some() && msg_sub == live_sub)
+                    || (msg_num.is_some() && msg_num == live_num);
+            }
+            msg_slot.is_some() && msg_slot == slot.slot_title()
+        })
+        .collect();
+    if matches.len() == 1
+        && candidates
+            .iter()
+            .filter(|s| s.id == matches[0].id)
+            .count()
+            == 1
+    {
+        Some(matches[0].id.clone())
+    } else {
+        None
+    }
+}
+
+pub fn sms_json(m: &SmsMessage) -> Value {
+    json!({
+        "id": m.identity(),
+        "sender": m.sender,
+        "content": m.content,
+        "timestamp": m.timestamp,
+        "deliveryId": m.delivery_id,
+        "direction": m.direction,
+        "outgoing": m.is_outgoing(),
+        "simSlot": m.sim_slot,
+        "simSubId": m.sim_sub_id,
+        "simNumber": m.sim_number,
+        "simCarrier": m.sim_carrier,
+        "simLabel": sms_line_label(m),
+    })
+}
+
+pub fn sim_slot_json(s: &SimSlot) -> Value {
+    json!({
+        "id": s.id,
+        "label": s.label,
+        "number": s.number,
+        "shortLabel": s.short_label(),
+        "displayName": s.display_name(),
+        "slotTitle": s.slot_title(),
+        "slotIndex": s.slot_index,
+        "subId": s.sub_id,
+        "carrierName": s.carrier_name,
+        "default": s.default,
+        "isDefaultVoice": s.is_default_voice,
+        "isDefaultSms": s.is_default_sms,
+    })
+}
+
+pub fn group_sms(
+    messages: &[SmsMessage],
+    agent_id: Option<&str>,
+    slots: &[SimSlot],
+) -> Vec<Value> {
     let mut seen = std::collections::HashSet::new();
-    messages.iter().filter(|m| seen.insert(&m.sender)).map(|m| json!({"sender":m.sender,"preview":m.content,"timestamp":m.timestamp,"outgoing":m.is_outgoing()})).collect()
+    messages
+        .iter()
+        .filter(|m| seen.insert(&m.sender))
+        .map(|m| {
+            json!({
+                "sender": m.sender,
+                "preview": m.content,
+                "timestamp": m.timestamp,
+                "outgoing": m.is_outgoing(),
+                "simLabel": sms_line_label(m),
+                "suggestedSimId": suggest_sim_slot_id(agent_id, &m.sender, messages, slots),
+            })
+        })
+        .collect()
 }

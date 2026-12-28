@@ -72,12 +72,16 @@ try {
     assert.equal((await request('/state')).callMuted, true);
     await request('/hangup', {callId:second});
     await request('/sms/send', {number:'12345', body:'offline fixture'});
+    await request('/dial', {number:'12345', simAccount:'missing'}, 400);
+    await request('/sms/send', {number:'12345', body:'bad', simAccount:'missing'}, 400);
     const final = await request('/state');
     assert.equal(final.call, null);
     assert.equal(final.callMuted, false);
+    assert.ok(Array.isArray(final.simSlots));
+    assert.ok(final.sms.some(item => item.content === '演示消息' && item.simLabel === 'SIM 1'));
     assert.ok(final.sms.some(item => item.content === 'offline fixture'));
     assert.ok(!existsSync(join(dir, 'store.json')));
-    console.log('PASS: private UI handoff, authorization, calls, stale hangup, DTMF, mute, SMS and mock isolation');
+    console.log('PASS: private UI handoff, authorization, calls, stale hangup, DTMF, mute, SMS, SIM validation and mock isolation');
 } finally {
     clearTimeout(timer);
     if (backend.pid && backend.exitCode === null && !backend.signalCode) {

@@ -7,7 +7,9 @@ mod calls;
 mod store;
 
 use airsim_audio::CallAudio;
-use airsim_protocol::{pair_manually, CallRecord, Credential, Endpoint, SignedClient, SmsMessage};
+use airsim_protocol::{
+    pair_manually, CallRecord, Credential, Endpoint, SignedClient, SimSlot, SmsMessage,
+};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -19,6 +21,7 @@ use uuid::Uuid;
 struct State {
     store: StoreData,
     client: Option<Arc<SignedClient>>,
+    sim_slots: Vec<SimSlot>,
     epoch: u64,
     revision: u64,
     scoped: bool,
@@ -232,6 +235,7 @@ impl App {
                 }
                 s.scoped = health.scoped_pcm();
                 s.owned = health.owned_dial();
+                s.sim_slots = health.sim_slots.unwrap_or_default();
                 let p = s.store.pairing.as_mut().unwrap();
                 if health.device_name.is_some() {
                     p.device_name = health.device_name;
@@ -304,6 +308,9 @@ impl App {
             match reply {
                 Ok(events) => {
                     s.revision = events.revision;
+                    if let Some(slots) = events.sim_slots {
+                        s.sim_slots = slots;
+                    }
                     self.apply_status(&mut s, events.call);
                     events.sms_pending > 0
                 }
@@ -379,8 +386,18 @@ impl App {
     }
 
     pub fn send_sms(&self, number: &str, body: &str) -> Result<(), String> {
+        self.send_sms_with_sim(number, body, None)
+    }
+
+    pub fn send_sms_with_sim(
+        &self,
+        number: &str,
+        body: &str,
+        sim_account: Option<&str>,
+    ) -> Result<(), String> {
         let _sending = self.sms_send.try_lock().map_err(|_| "正在发送短信")?;
         let number = number.trim();
+        let sim_account = sim_account.map(str::trim).filter(|v| !v.is_empty());
         if number.is_empty()
             || sanitize_number(number) != number
             || body.trim().is_empty()
@@ -388,17 +405,27 @@ impl App {
         {
             return Err("请检查收件号码和短信内容（最多 480 字）".into());
         }
-        let (client, agent) = {
+        let (client, agent, chosen_slot) = {
             let s = self.state.lock().unwrap();
+            let chosen = if let Some(id) = sim_account {
+                let matches: Vec<&SimSlot> = s.sim_slots.iter().filter(|slot| slot.id == id).collect();
+                if matches.len() != 1 {
+                    return Err("发送卡已变化，请重新选择".into());
+                }
+                Some(matches[0].clone())
+            } else {
+                None
+            };
             (
                 s.client.clone(),
                 s.store.pairing.as_ref().map(|p| p.agent_id.clone()),
+                chosen,
             )
         };
         if !self.mock
             && !client
                 .ok_or("尚未连接安卓")?
-                .send_sms(number, body)
+                .send_sms_with_sim(number, body, sim_account)
                 .map_err(|e| e.to_string())?
         {
             return Err("安卓端未确认已发送，请勿重复发送".into());
@@ -412,7 +439,21 @@ impl App {
                 timestamp: store::now_iso(),
                 delivery_id: Some(format!("local-{}", Uuid::new_v4())),
                 direction: Some("outgoing".into()),
-                sim_slot: None,
+                sim_slot: chosen_slot
+                    .as_ref()
+                    .map(|slot| slot.slot_title().unwrap_or_else(|| slot.short_label())),
+                sim_sub_id: chosen_slot
+                    .as_ref()
+                    .filter(|slot| (0..i32::MAX as i64).contains(&slot.sub_id))
+                    .map(|slot| slot.sub_id),
+                sim_number: chosen_slot
+                    .as_ref()
+                    .map(|slot| slot.number.trim().to_string())
+                    .filter(|n| !n.is_empty()),
+                sim_carrier: chosen_slot
+                    .as_ref()
+                    .map(|slot| slot.carrier_name.trim().to_string())
+                    .filter(|c| !c.is_empty()),
                 source_agent_id: agent,
             },
         );
@@ -471,7 +512,13 @@ impl App {
             "captureOk": self.audio.capture_ok(), "playbackOk": self.audio.playback_ok(), "audioError": self.audio.last_error(),
             "recents": s.store.recents.iter().map(store::call_json).collect::<Vec<_>>(),
             "sms": s.store.sms.iter().map(store::sms_json).collect::<Vec<_>>(),
-            "conversations": store::group_sms(&s.store.sms), "smsDraftSender": "",
+            "simSlots": s.sim_slots.iter().map(store::sim_slot_json).collect::<Vec<_>>(),
+            "conversations": store::group_sms(
+                &s.store.sms,
+                pair.map(|p| p.agent_id.as_str()),
+                &s.sim_slots
+            ),
+            "smsDraftSender": "",
         })
     }
 }

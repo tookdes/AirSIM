@@ -55,11 +55,25 @@ Item {
                 anchors.leftMargin: units.gu(2)
                 anchors.right: parent.right
                 anchors.rightMargin: units.gu(2)
-                Label {
-                    color: "#edf2f5"
-                    textFormat: Text.PlainText
-                    text: pane.appRoot ? pane.appRoot.displayName(modelData.sender)
-                                       : (modelData.sender || "")
+                Row {
+                    width: parent.width
+                    spacing: units.gu(1)
+                    Label {
+                        width: simTag.visible ? (parent.width - simTag.implicitWidth - units.gu(1)) : parent.width
+                        elide: Text.ElideRight
+                        color: "#edf2f5"
+                        textFormat: Text.PlainText
+                        text: pane.appRoot ? pane.appRoot.displayName(modelData.sender)
+                                           : (modelData.sender || "")
+                    }
+                    Label {
+                        id: simTag
+                        visible: !!(modelData.simLabel)
+                        color: "#22b8cf"
+                        font.pixelSize: FontUtils.sizeToPixels("x-small")
+                        textFormat: Text.PlainText
+                        text: modelData.simLabel || ""
+                    }
                 }
                 Label {
                     width: parent.width

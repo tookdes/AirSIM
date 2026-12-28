@@ -72,6 +72,19 @@ fn json_field(body: &str, field: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{field} must be a string"))
 }
 
+fn optional_json_field(body: &str, field: &str) -> Result<Option<String>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|error| format!("invalid JSON body: {error}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "request body must be a JSON object".to_string())?;
+    match object.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("{field} must be a string")),
+    }
+}
+
 impl Api {
     pub fn new(app: Arc<App>, dump_tree: bool) -> Self {
         let auth_token = std::env::var("AIRSIM_API_TOKEN")
@@ -297,9 +310,11 @@ impl Api {
                 self.hub.bump();
                 ok(json!({ "ok": true }))
             }
-            ("POST", ["dial"]) => {
-                complete(json_field(body, "number").and_then(|n| self.app.dial(&n)))
-            }
+            ("POST", ["dial"]) => complete((|| {
+                let n = json_field(body, "number")?;
+                let sim = optional_json_field(body, "simAccount")?;
+                self.app.dial_with_sim(&n, sim.as_deref())
+            })()),
             ("POST", [action @ ("answer" | "reject" | "hangup" | "dtmf" | "mute")]) => {
                 let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
                 complete(self.app.control(
@@ -309,10 +324,12 @@ impl Api {
                     v["value"].as_bool(),
                 ))
             }
-            ("POST", ["sms", "send"]) => complete(
-                json_field(body, "number")
-                    .and_then(|n| self.app.send_sms(&n, &json_field(body, "body")?)),
-            ),
+            ("POST", ["sms", "send"]) => complete((|| {
+                let n = json_field(body, "number")?;
+                let text = json_field(body, "body")?;
+                let sim = optional_json_field(body, "simAccount")?;
+                self.app.send_sms_with_sim(&n, &text, sim.as_deref())
+            })()),
             ("POST", ["sms", "delete"]) => {
                 let id = match json_field(body, "id") {
                     Ok(v) => v,
@@ -532,6 +549,20 @@ mod tests {
             .unwrap()
             .iter()
             .any(|m| m["content"] == "hello"));
+        assert_eq!(
+            api.route("POST", "/dial", r#"{"number":"10086","simAccount":123}"#)
+                .0,
+            400
+        );
+        assert_eq!(
+            api.route(
+                "POST",
+                "/sms/send",
+                r#"{"number":"10086","body":"hi","simAccount":"missing-slot"}"#
+            )
+            .0,
+            400
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

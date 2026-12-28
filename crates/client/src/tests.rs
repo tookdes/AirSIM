@@ -243,3 +243,86 @@ fn durable_sms_before_ack_and_mock_isolation() {
     assert_eq!(fs::read(path).unwrap(), b"broken");
     fs::remove_dir_all(&app.dir).unwrap();
 }
+
+#[test]
+fn sim_line_suggestion_and_explicit_sim_validation() {
+    use airsim_protocol::SimSlot;
+    let slot1 = SimSlot {
+        id: "acct-1".into(),
+        label: "SIM 1 · 移动".into(),
+        number: "+8613800138000".into(),
+        slot_index: 0,
+        sub_id: 10,
+        carrier_name: "中国移动".into(),
+        ..Default::default()
+    };
+    let slot2 = SimSlot {
+        id: "acct-2".into(),
+        label: "SIM 2 · 联通".into(),
+        number: "+8618600186000".into(),
+        slot_index: 1,
+        sub_id: 20,
+        carrier_name: "中国联通".into(),
+        ..Default::default()
+    };
+    let slots = vec![slot1.clone(), slot2.clone()];
+
+    let mut m1 = SmsMessage {
+        sender: "10086".into(),
+        content: "hi".into(),
+        timestamp: "2026-12-26T10:00:00Z".into(),
+        delivery_id: Some("d1".into()),
+        direction: Some("incoming".into()),
+        sim_slot: Some("SIM 2".into()),
+        sim_sub_id: Some(20),
+        sim_number: Some("18600186000".into()),
+        sim_carrier: Some("中国联通".into()),
+        source_agent_id: Some("agent-1".into()),
+    };
+    assert_eq!(
+        store::suggest_sim_slot_id(Some("agent-1"), "10086", &[m1.clone()], &slots).as_deref(),
+        Some("acct-2")
+    );
+    // Conflicting sub_id vs number must not guess a SIM.
+    m1.sim_sub_id = Some(10);
+    assert_eq!(
+        store::suggest_sim_slot_id(Some("agent-1"), "10086", &[m1.clone()], &slots),
+        None
+    );
+
+    // Slot-only legacy message still resolves uniquely.
+    let legacy_slot = SmsMessage {
+        sender: "10010".into(),
+        content: "bill".into(),
+        timestamp: "2026-12-26T11:00:00Z".into(),
+        delivery_id: Some("d2".into()),
+        direction: Some("incoming".into()),
+        sim_slot: Some("SIM 1".into()),
+        sim_sub_id: None,
+        sim_number: None,
+        sim_carrier: None,
+        source_agent_id: Some("agent-1".into()),
+    };
+    assert_eq!(
+        store::suggest_sim_slot_id(Some("agent-1"), "10010", &[legacy_slot], &slots).as_deref(),
+        Some("acct-1")
+    );
+
+    let app = app();
+    {
+        let mut s = app.state.lock().unwrap();
+        s.sim_slots = slots;
+    }
+    assert!(app.dial_with_sim("10086", Some("missing")).is_err());
+    app.dial_with_sim("10086", Some("acct-2")).unwrap();
+    let call_id = app.snapshot()["call"]["id"].as_str().unwrap().to_string();
+    app.control("hangup", &call_id, "", None).unwrap();
+
+    assert!(app.send_sms_with_sim("10086", "hello", Some("missing")).is_err());
+    app.send_sms_with_sim("10086", "hello", Some("acct-2")).unwrap();
+    let snap = app.snapshot();
+    assert_eq!(snap["sms"][0]["simSlot"], "SIM 2");
+    assert_eq!(snap["sms"][0]["simSubId"], 20);
+    assert_eq!(snap["sms"][0]["simCarrier"], "中国联通");
+    assert_eq!(snap["sms"][0]["simLabel"], "SIM 2 · 中国联通");
+}
