@@ -165,12 +165,12 @@ static dispatch_queue_t ASNetworkQueue(void) {
 
 - (void)applySlots:(id)values toDevice:(ASPairedDevice *)device {
     if (!device || ![values isKindOfClass:[NSArray class]]) return;
-    NSMutableArray *slots = [NSMutableArray array];
-    for (id item in values) {
-        ASSIMSlot *slot = [ASSIMSlot fromJSON:item];
-        if (slot) [slots addObject:slot];
-    }
+    NSArray *slots = [ASSIMSlot slotsFromJSONArray:values];
+    BOOL changed = !device.simSlots || ![device.simSlots isEqualToArray:slots];
     device.simSlots = slots;
+    if (changed && _online && [self.delegate respondsToSelector:@selector(vowlanClient:didUpdateOnline:agentID:)]) {
+        [self.delegate vowlanClient:self didUpdateOnline:_online agentID:_route.agentID];
+    }
 }
 
 - (void)probeNow {

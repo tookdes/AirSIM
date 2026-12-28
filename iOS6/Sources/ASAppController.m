@@ -85,6 +85,17 @@ NSString * const ASAppSMSDidUpdateNotification   = @"ASAppSMSDidUpdateNotificati
 
 #pragma mark - Transport Routing
 
+- (NSString *)activeAgentID {
+    NSString *selected = [ASLocalHistoryStore sharedStore].selectedAgentID;
+    if (selected.length > 0) return selected;
+    switch (self.activeTransport) {
+        case ASActiveTransportVoWLAN: return [ASVoWLANClient sharedClient].activeAgentID;
+        case ASActiveTransportVoBLE: return [ASVoBLEController sharedController].authenticatedIdentity;
+        case ASActiveTransportCloud: return [[ASCloudRelayClient sharedClient] resolvedAgentID:nil];
+        default: return nil;
+    }
+}
+
 - (void)recomputeTransport {
     ASConnectionMode mode = [[ASLocalHistoryStore sharedStore] connectionMode];
     NSString *selected = [ASLocalHistoryStore sharedStore].selectedAgentID;
@@ -356,9 +367,25 @@ NSString * const ASAppSMSDidUpdateNotification   = @"ASAppSMSDidUpdateNotificati
     NSString *aid = tr == ASActiveTransportVoWLAN ? [ASVoWLANClient sharedClient].activeAgentID :
         (tr == ASActiveTransportVoBLE ? [ASVoBLEController sharedController].authenticatedIdentity :
          [[ASCloudRelayClient sharedClient] resolvedAgentID:[ASLocalHistoryStore sharedStore].selectedAgentID]);
+    ASPairedDevice *device = [[ASLocalHistoryStore sharedStore] deviceForAgentID:aid];
+    ASSIMSlot *chosenSlot = nil;
+    if (simAccount.length > 0) {
+        NSUInteger matchCount = 0;
+        for (ASSIMSlot *slot in device.simSlots) {
+            if ([slot.slotID isEqualToString:simAccount]) {
+                chosenSlot = slot;
+                matchCount++;
+            }
+        }
+        if (matchCount != 1) {
+            if (completion) completion([NSError errorWithDomain:@"com.airsim.ios6" code:-3
+                                                       userInfo:@{NSLocalizedDescriptionKey: @"发送卡已变化，请重新选择"}]);
+            return;
+        }
+    }
     void (^done)(NSError *) = ^(NSError *err) {
         if (!err) {
-            BOOL saved = [[ASLocalHistoryStore sharedStore] appendOutgoingSMSTo:cleanNum content:cleanMsg agentID:aid simSlot:simAccount];
+            BOOL saved = [[ASLocalHistoryStore sharedStore] appendOutgoingSMSTo:cleanNum content:cleanMsg agentID:aid slot:chosenSlot];
             if (!saved) {
                 // The network send succeeded. Do not leave the UI offering a retry.
                 [[[UIAlertView alloc] initWithTitle:@"短信已发送" message:@"本机副本未能保存，请检查存储空间，勿重复发送。"
@@ -425,6 +452,14 @@ NSString * const ASAppSMSDidUpdateNotification   = @"ASAppSMSDidUpdateNotificati
         [self postLocalNotificationTitle:[NSString stringWithFormat:@"%@: %@", name, sms.content ?: @""]];
         [[NSNotificationCenter defaultCenter] postNotificationName:ASAppSMSDidUpdateNotification object:self];
     }
+}
+
+- (void)vobleController:(ASVoBLEController *)controller didUpdateSIMSlots:(NSArray *)slots forAgentID:(NSString *)agentID {
+    (void)controller;
+    ASPairedDevice *device = [[ASLocalHistoryStore sharedStore] deviceForAgentID:agentID];
+    if (!device) return;
+    device.simSlots = slots;
+    [[NSNotificationCenter defaultCenter] postNotificationName:ASAppStateDidChangeNotification object:self];
 }
 
 - (void)cloudRelayClient:(ASCloudRelayClient *)client didUpdateOnline:(BOOL)online statusText:(NSString *)statusText {

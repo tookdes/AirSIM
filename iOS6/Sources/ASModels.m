@@ -64,7 +64,33 @@ NSString *ASActiveTransportTitle(ASActiveTransport transport) {
 
 @end
 
+static BOOL ASIntNumber(id value, NSInteger minVal, NSInteger maxVal, NSInteger *outVal) {
+    if (![value isKindOfClass:[NSNumber class]]) return NO;
+    CFNumberRef ref = (__bridge CFNumberRef)value;
+    if (CFGetTypeID(ref) != CFNumberGetTypeID() || CFNumberIsFloatType(ref)) return NO;
+    long long v = [value longLongValue];
+    if (v < minVal || v > maxVal) return NO;
+    if (outVal) *outVal = (NSInteger)v;
+    return YES;
+}
+
 @implementation ASSIMSlot
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _slotIndex = -1;
+        _subID = -1;
+    }
+    return self;
+}
+
+- (NSString *)canonicalSlotTitle {
+    if (self.slotIndex >= 0 && self.slotIndex < 8) {
+        return [NSString stringWithFormat:@"SIM %ld", (long)(self.slotIndex + 1)];
+    }
+    return nil;
+}
 
 - (NSString *)displayName {
     if (self.number.length > 0) {
@@ -79,10 +105,48 @@ NSString *ASActiveTransportTitle(ASActiveTransport transport) {
     slot.slotID = [json[@"id"] isKindOfClass:[NSString class]] ? json[@"id"] : @"";
     slot.label = [json[@"label"] isKindOfClass:[NSString class]] ? json[@"label"] : @"SIM";
     slot.number = [json[@"number"] isKindOfClass:[NSString class]] ? json[@"number"] : nil;
+    NSInteger idx = -1;
+    slot.slotIndex = ASIntNumber(json[@"slot_index"], 0, 7, &idx) ? idx : -1;
+    NSInteger sub = -1;
+    slot.subID = ASIntNumber(json[@"sub_id"], 0, INT32_MAX - 1, &sub) ? sub : -1;
+    if ([json[@"carrier_name"] isKindOfClass:[NSString class]]) {
+        NSString *carrier = [json[@"carrier_name"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (carrier.length > 0 && carrier.length <= 256 &&
+            [carrier rangeOfCharacterFromSet:[NSCharacterSet controlCharacterSet]].location == NSNotFound) {
+            slot.carrierName = carrier;
+        }
+    }
+    slot.isEmbedded = ASJSONTrue(json[@"is_embedded"]);
     slot.isDefault = [json[@"default"] isEqual:@YES];
     slot.isDefaultVoice = [json[@"is_default_voice"] isEqual:@YES];
     slot.isDefaultSMS = [json[@"is_default_sms"] isEqual:@YES];
     return slot.slotID.length > 0 ? slot : nil;
+}
+
++ (NSArray *)slotsFromJSONArray:(id)values {
+    if (![values isKindOfClass:[NSArray class]]) return @[];
+    NSMutableArray *slots = [NSMutableArray array];
+    for (id item in values) {
+        ASSIMSlot *slot = [self fromJSON:item];
+        if (slot) [slots addObject:slot];
+    }
+    return slots;
+}
+
+- (BOOL)isEqual:(id)object {
+    if (self == object) return YES;
+    if (![object isKindOfClass:[ASSIMSlot class]]) return NO;
+    ASSIMSlot *other = (ASSIMSlot *)object;
+    return [self.slotID ?: @"" isEqualToString:other.slotID ?: @""] &&
+           [self.label ?: @"" isEqualToString:other.label ?: @""] &&
+           [self.number ?: @"" isEqualToString:other.number ?: @""] &&
+           [self.carrierName ?: @"" isEqualToString:other.carrierName ?: @""] &&
+           self.slotIndex == other.slotIndex &&
+           self.subID == other.subID &&
+           self.isEmbedded == other.isEmbedded &&
+           self.isDefault == other.isDefault &&
+           self.isDefaultVoice == other.isDefaultVoice &&
+           self.isDefaultSMS == other.isDefaultSMS;
 }
 
 @end
@@ -180,6 +244,59 @@ NSString *ASActiveTransportTitle(ASActiveTransport transport) {
 
 @implementation ASSMSMessage
 
++ (NSString *)lineNumberKey:(NSString *)number {
+    if (![number isKindOfClass:[NSString class]]) return nil;
+    NSString *raw = [number stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (raw.length == 0 || [raw lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 64) return nil;
+    NSMutableString *digits = [NSMutableString stringWithCapacity:raw.length];
+    for (NSUInteger i = 0; i < raw.length; i++) {
+        unichar ch = [raw characterAtIndex:i];
+        if (ch == ' ' || ch == '(' || ch == ')' || ch == '-' || ch == '.') continue;
+        [digits appendFormat:@"%C", ch];
+    }
+    BOOL hasPlus = [digits hasPrefix:@"+"];
+    NSString *unsignedDigits = hasPlus ? [digits substringFromIndex:1] : digits;
+    if (unsignedDigits.length < 7 || unsignedDigits.length > 20) return nil;
+    for (NSUInteger i = 0; i < unsignedDigits.length; i++) {
+        unichar c = [unsignedDigits characterAtIndex:i];
+        if (c < '0' || c > '9') return nil;
+    }
+    NSString *cn = nil;
+    if ([unsignedDigits hasPrefix:@"86"]) cn = [unsignedDigits substringFromIndex:2];
+    else if ([unsignedDigits hasPrefix:@"0086"]) cn = [unsignedDigits substringFromIndex:4];
+    if (cn.length == 11 && [cn characterAtIndex:0] == '1') {
+        unichar second = [cn characterAtIndex:1];
+        if (second >= '3' && second <= '9') return cn;
+    }
+    return digits;
+}
+
++ (NSString *)canonicalSIMSlot:(NSString *)slot {
+    if (![slot isKindOfClass:[NSString class]]) return nil;
+    NSString *trimmed = [slot stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (![trimmed hasPrefix:@"SIM "] || trimmed.length < 5 || trimmed.length > 6) return nil;
+    NSString *rest = [trimmed substringFromIndex:4];
+    unichar first = [rest characterAtIndex:0];
+    if (first < '1' || first > '9') return nil;
+    if (rest.length == 2) {
+        unichar second = [rest characterAtIndex:1];
+        if (second < '0' || second > '9') return nil;
+    }
+    return trimmed;
+}
+
+- (NSString *)simLineLabel {
+    NSString *slot = [self.simSlot stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *carrier = [self.simCarrier stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (slot.length > 0 && carrier.length > 0) {
+        return [slot rangeOfString:carrier].location != NSNotFound ? slot
+            : [NSString stringWithFormat:@"%@ · %@", slot, carrier];
+    }
+    if (slot.length > 0) return slot;
+    if (carrier.length > 0) return carrier;
+    return nil;
+}
+
 - (NSString *)uniqueKey {
     if (self.deliveryID.length > 0) {
         return [NSString stringWithFormat:@"delivery:%@:%@", self.sourceAgentID ?: @"", self.deliveryID];
@@ -201,6 +318,9 @@ NSString *ASActiveTransportTitle(ASActiveTransport transport) {
     [aCoder encodeBool:self.isOutgoing forKey:@"isOutgoing"];
     [aCoder encodeObject:self.sourceAgentID forKey:@"sourceAgentID"];
     [aCoder encodeObject:self.simSlot forKey:@"simSlot"];
+    [aCoder encodeObject:self.simSubID forKey:@"simSubID"];
+    [aCoder encodeObject:self.simNumber forKey:@"simNumber"];
+    [aCoder encodeObject:self.simCarrier forKey:@"simCarrier"];
 }
 
 - (instancetype)initWithCoder:(NSCoder *)aDecoder {
@@ -214,6 +334,13 @@ NSString *ASActiveTransportTitle(ASActiveTransport transport) {
         _isOutgoing = [aDecoder decodeBoolForKey:@"isOutgoing"];
         _sourceAgentID = [aDecoder decodeObjectForKey:@"sourceAgentID"];
         _simSlot = [aDecoder decodeObjectForKey:@"simSlot"];
+        id rawSub = [aDecoder decodeObjectForKey:@"simSubID"];
+        NSInteger subVal = -1;
+        if (ASIntNumber(rawSub, 0, INT32_MAX - 1, &subVal)) _simSubID = @(subVal);
+        id rawNum = [aDecoder decodeObjectForKey:@"simNumber"];
+        if ([rawNum isKindOfClass:[NSString class]]) _simNumber = rawNum;
+        id rawCarrier = [aDecoder decodeObjectForKey:@"simCarrier"];
+        if ([rawCarrier isKindOfClass:[NSString class]]) _simCarrier = rawCarrier;
     }
     return self;
 }
@@ -241,6 +368,21 @@ NSString *ASActiveTransportTitle(ASActiveTransport transport) {
         m.simSlot = json[@"sim_slot"];
     } else if ([json[@"sim_slot"] isKindOfClass:[NSNumber class]]) {
         m.simSlot = [json[@"sim_slot"] stringValue];
+    }
+    NSInteger subVal = -1;
+    if (ASIntNumber(json[@"sim_sub_id"], 0, INT32_MAX - 1, &subVal)) {
+        m.simSubID = @(subVal);
+    }
+    if ([json[@"sim_number"] isKindOfClass:[NSString class]]) {
+        NSString *num = [json[@"sim_number"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([self lineNumberKey:num]) m.simNumber = num;
+    }
+    if ([json[@"sim_carrier"] isKindOfClass:[NSString class]]) {
+        NSString *carrier = [json[@"sim_carrier"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (carrier.length > 0 && [carrier lengthOfBytesUsingEncoding:NSUTF8StringEncoding] <= 256 &&
+            [carrier rangeOfCharacterFromSet:[NSCharacterSet controlCharacterSet]].location == NSNotFound) {
+            m.simCarrier = carrier;
+        }
     }
     return m.content.length > 0 ? m : nil;
 }

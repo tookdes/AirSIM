@@ -18,6 +18,7 @@
 - (void)vobleController:(ASVoBLEController *)controller didPresentSASCode:(NSString *)sasCode;
 - (void)vobleController:(ASVoBLEController *)controller didReceiveCallStatus:(ASCallRecord *)call;
 - (void)vobleController:(ASVoBLEController *)controller didReceiveSMS:(ASSMSMessage *)sms;
+- (void)vobleController:(ASVoBLEController *)controller didUpdateSIMSlots:(NSArray *)slots forAgentID:(NSString *)agentID;
 @end
 
 /// Full CoreBluetooth Central controller for iOS 6 (ARMv7) with Q5/Q6 runtime guards.

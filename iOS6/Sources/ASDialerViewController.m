@@ -167,7 +167,7 @@ static UIImage *ASKeyImage(UIImage *sheet, NSUInteger index) {
 
 - (void)updateStatusBanner {
     ASAppController *ctrl = [ASAppController sharedController];
-    NSString *agentID = [ASLocalHistoryStore sharedStore].selectedAgentID;
+    NSString *agentID = [ctrl activeAgentID];
     if (_selectedSIMSlotID && (![_simAgentID isEqual:agentID] ||
         ![[[[ASLocalHistoryStore sharedStore] deviceForAgentID:agentID].simSlots valueForKey:@"slotID"] containsObject:_selectedSIMSlotID])) {
         _selectedSIMSlotID = nil;
@@ -210,7 +210,7 @@ static UIImage *ASKeyImage(UIImage *sheet, NSUInteger index) {
 }
 
 - (void)onSelectSIM {
-    NSString *aid = [[ASLocalHistoryStore sharedStore] selectedAgentID];
+    NSString *aid = [[ASAppController sharedController] activeAgentID];
     ASPairedDevice *dev = [[ASLocalHistoryStore sharedStore] deviceForAgentID:aid];
     if (dev.simSlots.count == 0) {
         UIAlertView *av = [[UIAlertView alloc] initWithTitle:@"SIM 卡选择"
@@ -243,7 +243,7 @@ static UIImage *ASKeyImage(UIImage *sheet, NSUInteger index) {
         [_simButton setTitle:@"默认 SIM 卡" forState:UIControlStateNormal];
         return;
     }
-    NSString *aid = [[ASLocalHistoryStore sharedStore] selectedAgentID];
+    NSString *aid = [[ASAppController sharedController] activeAgentID];
     ASPairedDevice *dev = [[ASLocalHistoryStore sharedStore] deviceForAgentID:aid];
     NSUInteger idx = (NSUInteger)(buttonIndex - 1);
     if (idx < _displayedSlots.count && [_simAgentID isEqual:aid]) {

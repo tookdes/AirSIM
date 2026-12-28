@@ -164,6 +164,23 @@ static BOOL ASValidPairHost(NSString *host, BOOL tls) {
 
 #pragma mark - Pairing Crypto & Exchange
 
++ (NSError *)errorForClaimStatusCode:(NSInteger)statusCode {
+    if (statusCode == 403) {
+        return [NSError errorWithDomain:@"com.airsim.ios6.pair" code:403
+                               userInfo:@{NSLocalizedDescriptionKey: @"安卓拒绝当前网络来源，请确认处于同一局域网或 Tailscale"}];
+    }
+    if (statusCode == 409) {
+        return [NSError errorWithDomain:@"com.airsim.ios6.pair" code:409
+                               userInfo:@{NSLocalizedDescriptionKey: @"安卓正在通话中，请在挂断后重新配对"}];
+    }
+    if (statusCode == 410) {
+        return [NSError errorWithDomain:@"com.airsim.ios6.pair" code:410
+                               userInfo:@{NSLocalizedDescriptionKey: @"配对窗口已过期，请在安卓端重新打开"}];
+    }
+    return [NSError errorWithDomain:@"com.airsim.ios6.pair" code:statusCode
+                           userInfo:@{NSLocalizedDescriptionKey: @"配对被拒绝，请核对 6 位验证码"}];
+}
+
 + (NSString *)pairingClientID {
     static NSString *const key = @"airsim.ios6.pairing_client_id";
     NSString *value = [[NSUserDefaults standardUserDefaults] stringForKey:key];
@@ -279,19 +296,8 @@ static BOOL ASValidPairHost(NSString *host, BOOL tls) {
                                                timeout:20.0
                                                  error:error];
     if (!resp) return nil;
-    if (resp.statusCode == 403) {
-        if (error) *error = [NSError errorWithDomain:@"com.airsim.ios6.pair" code:403
-                                            userInfo:@{NSLocalizedDescriptionKey: @"安卓拒绝当前网络来源，请确认处于同一局域网或 Tailscale"}];
-        return nil;
-    }
-    if (resp.statusCode == 410) {
-        if (error) *error = [NSError errorWithDomain:@"com.airsim.ios6.pair" code:410
-                                            userInfo:@{NSLocalizedDescriptionKey: @"配对窗口已过期，请在安卓端重新打开"}];
-        return nil;
-    }
     if (resp.statusCode != 200) {
-        if (error) *error = [NSError errorWithDomain:@"com.airsim.ios6.pair" code:resp.statusCode
-                                            userInfo:@{NSLocalizedDescriptionKey: @"配对被拒绝，请核对 6 位验证码"}];
+        if (error) *error = [[self class] errorForClaimStatusCode:resp.statusCode];
         return nil;
     }
 

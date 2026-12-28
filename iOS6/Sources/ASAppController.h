@@ -15,6 +15,7 @@ extern NSString * const ASAppSMSDidUpdateNotification;
 @property (nonatomic, readonly) ASCallRecord *activeCall;
 @property (nonatomic, readonly) ASActiveTransport activeCallTransport;
 @property (nonatomic, readonly) NSString *statusSummary;
+- (NSString *)activeAgentID;
 
 - (void)startAllServices;
 - (void)stopAllServices;

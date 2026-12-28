@@ -100,9 +100,11 @@ static void ASShowDeleteWarning(void) {
     ASSMSMessage *latest = t[@"latest"];
 
     cell.textLabel.text = [[ASContactStore sharedStore] displayNameForNumber:sender];
-    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@",
-                                 [ASDateParser shortTimeString:latest.timestamp],
-                                 latest.content ?: @""];
+    NSString *timeStr = [ASDateParser shortTimeString:latest.timestamp];
+    NSString *line = [latest simLineLabel];
+    cell.detailTextLabel.text = line.length > 0
+        ? [NSString stringWithFormat:@"%@ · %@ · %@", timeStr, line, latest.content ?: @""]
+        : [NSString stringWithFormat:@"%@ · %@", timeStr, latest.content ?: @""];
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     return cell;
 }
@@ -138,13 +140,19 @@ static void ASShowDeleteWarning(void) {
 
 #pragma mark - ASSMSChatViewController
 
-@interface ASSMSChatViewController () <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate> {
+@interface ASSMSChatViewController () <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate, UIActionSheetDelegate> {
     NSString *_sender;
     NSArray *_messages;
     UITableView *_tableView;
+    UIButton *_simButton;
     UIView *_inputBar;
     UITextField *_textField;
     UIButton *_sendButton;
+    NSString *_selectedSIMSlotID;
+    NSString *_simAgentID;
+    NSArray *_displayedSlots;
+    BOOL _simUserSelected;
+    CGFloat _keyboardHeight;
 }
 @end
 
@@ -175,6 +183,23 @@ static void ASShowDeleteWarning(void) {
     _tableView.dataSource = self;
     _tableView.delegate = self;
     [self.view addSubview:_tableView];
+
+    _simButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    _simButton.frame = CGRectMake(0, h - barH - 28.0f, w, 28.0f);
+    _simButton.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+    _simButton.backgroundColor = [UIColor colorWithWhite:0.97 alpha:1.0];
+    _simButton.titleLabel.font = [UIFont systemFontOfSize:12];
+    _simButton.titleLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    _simButton.contentEdgeInsets = UIEdgeInsetsMake(0, 10, 0, 10);
+    [_simButton setTitleColor:[UIColor colorWithRed:0.15 green:0.45 blue:0.85 alpha:1.0] forState:UIControlStateNormal];
+    [_simButton setTitle:@"发送线路：默认 SIM 卡 ▾" forState:UIControlStateNormal];
+    [_simButton addTarget:self action:@selector(onSelectSIM) forControlEvents:UIControlEventTouchUpInside];
+    UIView *simBorder = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 1.0f)];
+    simBorder.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleBottomMargin;
+    simBorder.backgroundColor = [UIColor colorWithWhite:0.86 alpha:1.0];
+    [_simButton addSubview:simBorder];
+    _simButton.hidden = YES;
+    [self.view addSubview:_simButton];
 
     _inputBar = [[UIView alloc] initWithFrame:CGRectMake(0, h - barH, w, barH)];
     _inputBar.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
@@ -208,8 +233,10 @@ static void ASShowDeleteWarning(void) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reloadMessages) name:ASAppSMSDidUpdateNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(syncSIMSelection) name:ASAppStateDidChangeNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onKeyboardWillShow:) name:UIKeyboardWillShowNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onKeyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];
+    [self syncSIMSelection];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
@@ -217,8 +244,49 @@ static void ASShowDeleteWarning(void) {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
+- (void)layoutBars {
+    CGFloat barH = 44.0f;
+    CGFloat simH = _simButton.hidden ? 0.0f : 28.0f;
+    CGFloat w = self.view.bounds.size.width;
+    CGFloat h = self.view.bounds.size.height;
+    _tableView.frame = CGRectMake(0, 0, w, MAX(0.0f, h - barH - simH - _keyboardHeight));
+    _simButton.frame = CGRectMake(0, h - barH - simH - _keyboardHeight, w, simH);
+    _inputBar.frame = CGRectMake(0, h - barH - _keyboardHeight, w, barH);
+}
+
+- (void)syncSIMSelection {
+    NSString *aid = [[ASAppController sharedController] activeAgentID];
+    ASPairedDevice *dev = [[ASLocalHistoryStore sharedStore] deviceForAgentID:aid];
+    if (![_simAgentID ?: @"" isEqualToString:aid ?: @""]) {
+        _simAgentID = [aid copy];
+        _selectedSIMSlotID = nil;
+        _simUserSelected = NO;
+    }
+    ASSIMSlot *current = nil;
+    for (ASSIMSlot *slot in dev.simSlots) {
+        if ([slot.slotID isEqualToString:_selectedSIMSlotID]) {
+            current = slot;
+            break;
+        }
+    }
+    if (_selectedSIMSlotID.length > 0 && !current) {
+        _selectedSIMSlotID = nil;
+        _simUserSelected = NO;
+    }
+    if (!_simUserSelected && dev.simSlots.count > 1) {
+        ASSIMSlot *suggested = [[ASLocalHistoryStore sharedStore] suggestedSIMSlotForSender:_sender agentID:aid candidates:dev.simSlots];
+        _selectedSIMSlotID = [suggested.slotID copy];
+        current = suggested;
+    }
+    _simButton.hidden = (dev.simSlots.count <= 1);
+    NSString *label = current ? [current displayName] : @"默认 SIM 卡";
+    [_simButton setTitle:[NSString stringWithFormat:@"发送线路：%@ ▾", label] forState:UIControlStateNormal];
+    [self layoutBars];
+}
+
 - (void)reloadMessages {
     _messages = [[ASLocalHistoryStore sharedStore] messagesForSender:_sender];
+    [self syncSIMSelection];
     [_tableView reloadData];
     if (_messages.count > 0) {
         NSIndexPath *last = [NSIndexPath indexPathForRow:(NSInteger)_messages.count - 1 inSection:0];
@@ -231,23 +299,17 @@ static void ASShowDeleteWarning(void) {
     CGRect localKB = [self.view convertRect:kb fromView:nil];
     CGFloat kh = self.view.bounds.size.height - localKB.origin.y;
     if (kh < 0) kh = 0;
-    CGFloat barH = 44.0f;
-    CGFloat w = self.view.bounds.size.width;
-    CGFloat h = self.view.bounds.size.height;
+    _keyboardHeight = kh;
     [UIView animateWithDuration:0.25 animations:^{
-        _tableView.frame = CGRectMake(0, 0, w, h - barH - kh);
-        _inputBar.frame = CGRectMake(0, h - barH - kh, w, barH);
+        [self layoutBars];
     }];
 }
 
 - (void)onKeyboardWillHide:(NSNotification *)n {
     (void)n;
-    CGFloat barH = 44.0f;
-    CGFloat w = self.view.bounds.size.width;
-    CGFloat h = self.view.bounds.size.height;
+    _keyboardHeight = 0.0f;
     [UIView animateWithDuration:0.25 animations:^{
-        _tableView.frame = CGRectMake(0, 0, w, h - barH);
-        _inputBar.frame = CGRectMake(0, h - barH, w, barH);
+        [self layoutBars];
     }];
 }
 
@@ -261,13 +323,53 @@ static void ASShowDeleteWarning(void) {
     if (scrollView == _tableView) [_textField resignFirstResponder];
 }
 
+- (void)onSelectSIM {
+    [_textField resignFirstResponder];
+    NSString *aid = [[ASAppController sharedController] activeAgentID];
+    ASPairedDevice *dev = [[ASLocalHistoryStore sharedStore] deviceForAgentID:aid];
+    if (dev.simSlots.count <= 1) return;
+    UIActionSheet *sheet = [[UIActionSheet alloc] initWithTitle:@"选择发送 SMS 的 SIM 卡"
+                                                       delegate:self
+                                              cancelButtonTitle:nil
+                                         destructiveButtonTitle:nil
+                                              otherButtonTitles:nil];
+    [sheet addButtonWithTitle:@"默认 SIM 卡"];
+    _simAgentID = [aid copy];
+    _displayedSlots = [dev.simSlots copy];
+    for (ASSIMSlot *slot in _displayedSlots) {
+        [sheet addButtonWithTitle:[slot displayName]];
+    }
+    sheet.cancelButtonIndex = [sheet addButtonWithTitle:@"取消"];
+    [sheet showInView:self.view];
+}
+
+- (void)actionSheet:(UIActionSheet *)actionSheet clickedButtonAtIndex:(NSInteger)buttonIndex {
+    if (buttonIndex == actionSheet.cancelButtonIndex) return;
+    if (buttonIndex == 0) {
+        _selectedSIMSlotID = nil;
+        _simUserSelected = YES;
+        [self syncSIMSelection];
+        return;
+    }
+    NSString *aid = [[ASAppController sharedController] activeAgentID];
+    ASPairedDevice *dev = [[ASLocalHistoryStore sharedStore] deviceForAgentID:aid];
+    NSUInteger idx = (NSUInteger)(buttonIndex - 1);
+    if (idx < _displayedSlots.count && [_simAgentID isEqual:aid]) {
+        ASSIMSlot *slot = _displayedSlots[idx];
+        if (![[dev.simSlots valueForKey:@"slotID"] containsObject:slot.slotID]) return;
+        _selectedSIMSlotID = [slot.slotID copy];
+        _simUserSelected = YES;
+        [self syncSIMSelection];
+    }
+}
+
 - (void)onSend {
     if (!_sendButton.enabled) return;
     NSString *draft = [_textField.text copy];
     NSString *text = [draft stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (text.length == 0) return;
     _sendButton.enabled = NO;
-    [[ASAppController sharedController] sendSMSTo:_sender message:text simAccount:nil completion:^(NSError *error) {
+    [[ASAppController sharedController] sendSMSTo:_sender message:text simAccount:_selectedSIMSlotID completion:^(NSError *error) {
         _sendButton.enabled = YES;
         if (error) {
             UIAlertView *av = [[UIAlertView alloc] initWithTitle:@"发送失败"
@@ -284,7 +386,17 @@ static void ASShowDeleteWarning(void) {
 }
 
 - (void)onCallSender {
-    [[ASAppController sharedController] dialNumber:_sender simAccount:nil completion:nil];
+    [self syncSIMSelection];
+    [[ASAppController sharedController] dialNumber:_sender simAccount:_selectedSIMSlotID completion:^(NSError *error) {
+        if (error) {
+            UIAlertView *av = [[UIAlertView alloc] initWithTitle:@"呼叫失败"
+                                                         message:error.localizedDescription
+                                                        delegate:nil
+                                               cancelButtonTitle:@"确定"
+                                               otherButtonTitles:nil];
+            [av show];
+        }
+    }];
 }
 
 #pragma mark - Table DataSource & Bubble Layout (Q13 Clean Reuse)
@@ -342,12 +454,16 @@ static void ASShowDeleteWarning(void) {
     [bubble addSubview:lbl];
     [cell.contentView addSubview:bubble];
 
-    UILabel *ts = [[UILabel alloc] initWithFrame:CGRectMake(x, bubbleH + 6.0f, bubbleW, 12.0f)];
+    CGFloat metaW = MAX(bubbleW, MIN(tableView.bounds.size.width - 24.0f, 180.0f));
+    CGFloat metaX = m.isOutgoing ? (tableView.bounds.size.width - metaW - 12.0f) : 12.0f;
+    UILabel *ts = [[UILabel alloc] initWithFrame:CGRectMake(metaX, bubbleH + 6.0f, metaW, 12.0f)];
     ts.backgroundColor = [UIColor clearColor];
     ts.font = [UIFont systemFontOfSize:10];
     ts.textColor = [UIColor grayColor];
     ts.textAlignment = m.isOutgoing ? NSTextAlignmentRight : NSTextAlignmentLeft;
-    ts.text = [ASDateParser shortTimeString:m.timestamp];
+    NSString *timeStr = [ASDateParser shortTimeString:m.timestamp];
+    NSString *line = [m simLineLabel];
+    ts.text = line.length > 0 ? [NSString stringWithFormat:@"%@ · %@", line, timeStr] : timeStr;
     [cell.contentView addSubview:ts];
 
     return cell;

@@ -388,6 +388,12 @@ static NSDictionary *ASObject(NSData *data) {
             [self close:@"蓝牙设备身份或通话序号同步失败" cancel:YES]; return;
         }
         self->_floor = MAX(self->_floor, floor.unsignedLongLongValue);
+        if ([info[@"sim_slots"] isKindOfClass:[NSArray class]] &&
+            [self.delegate respondsToSelector:@selector(vobleController:didUpdateSIMSlots:forAgentID:)]) {
+            [self.delegate vobleController:self
+                         didUpdateSIMSlots:[ASSIMSlot slotsFromJSONArray:info[@"sim_slots"]]
+                                forAgentID:self->_identity];
+        }
         [self status:@"VoBLE 已就绪" ready:YES];
         if (self->_deferredRing) [self publishCall:self->_deferredRing];
         self->_deferredRing = nil;

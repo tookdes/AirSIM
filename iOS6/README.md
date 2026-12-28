@@ -12,9 +12,9 @@
 
 ### 1.0.1 的兼容性边界
 
-对照 Android 0.9.12 的网关与 AVF 实现，只有本机发起或接听并核对归属的通话才会打开语音通道。切换设备或网络不应把旧回调、按键或麦克风带入另一通电话。挂断未确认时请核对安卓电话状态；不要重复拨号。紧急呼叫请直接使用系统电话。
+对照 Android 0.9.12 的网关与 AVF 实现，只有本机发起或接听并核对归属的通话才会打开语音通道。切换设备或网络不应把旧回调、按键或麦克风带入另一通电话。挂断未确认时请核对安卓电话状态；不要重复拨号。安卓通话中打开配对将收到 HTTP 409 并保留现有凭据。紧急呼叫请直接使用系统电话。
 
-收件按设备和投递 ID 去重。先私有写盘，再分批确认；AVF 收到确认后可能删除 SIM/ME 上的原短信。记录损坏或写盘失败时不确认新收件。删除标记先于历史清理保存，避免重启后恢复已删内容。
+收件按设备和投递 ID 去重。先私有写盘，再分批确认；AVF 收到确认后可能删除 SIM/ME 上的原短信。记录损坏或写盘失败时不确认新收件。删除标记先于历史清理保存，避免重启后恢复已删内容。多卡设备支持解析 `sim_slot` / `sim_sub_id` / `sim_number` / `sim_carrier` 线路标识，并在短信对话页按原接收卡建议回复线路或手动切换发送卡。
 
 ## 构建方法
 
@@ -53,7 +53,7 @@ make package FINALPACKAGE=1 DEBUG=0
   trap 'rm -rf "$scratch"' EXIT
   xcrun clang -O2 -DNDEBUG -fobjc-arc -fblocks -Wall -Werror -Wno-deprecated-declarations \
     -I"$MBEDTLS_SRC/include" -ISources Tests/{CompatProtocol,OfflineRegression}.m \
-    Sources/{ASCrypto,ASVoWLANAuth,ASKeychainStore,ASModels,ASVoBLEProtocol,ASVoWLANRoute,ASTLSTransport,ASLocalHistoryStore,ASPrivateFile,ASVoWLANClient}.m \
+    Sources/{ASCrypto,ASVoWLANAuth,ASKeychainStore,ASModels,ASVoBLEProtocol,ASVoWLANRoute,ASTLSTransport,ASLocalHistoryStore,ASPrivateFile,ASVoWLANClient,ASSamsungPairingClient}.m \
     -framework Foundation -framework Security -framework CFNetwork \
     -L"$MBEDTLS_BUILD/library" -lmbedtls -lmbedx509 -lmbedcrypto -o "$scratch/compat"
   "$scratch/compat"

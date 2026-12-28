@@ -41,4 +41,6 @@
                    localOnly:(BOOL)localOnly
                   completion:(void (^)(ASPairedDevice *device, NSString *message, NSError *error))completion;
 
++ (NSError *)errorForClaimStatusCode:(NSInteger)statusCode;
+
 @end

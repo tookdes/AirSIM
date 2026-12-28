@@ -1,6 +1,7 @@
 // Offline regression tests. Never instantiate the microphone or the real store.
 #import "ASLocalHistoryStore.h"
 #import "ASVoWLANClient.h"
+#import "ASSamsungPairingClient.h"
 #import "ASCallPCM.h"
 #import "ASAudioEngine.h"
 #import "ASPrivateFile.h"
@@ -108,6 +109,69 @@ int ASRunOfflineTests(void) {
     check(ASWritePrivateFile(invalid, history), "prepare unreadable archive");
     store = [ASOfflineStore new];
     check(![store commitInbox:@[b] acknowledgedIDs:&ack] && !ack.count && [[NSData dataWithContentsOfFile:history] isEqual:invalid], "unreadable history preserved without ACK");
+
+    // Line-aware SMS metadata, conflict guards, and pairing 409 error
+    NSError *pair409 = [ASSamsungPairingClient errorForClaimStatusCode:409];
+    check(pair409.code == 409 && [pair409.localizedDescription rangeOfString:@"通话"].location != NSNotFound, "pairing 409 reports call in progress");
+
+    NSArray *slots = [ASSIMSlot slotsFromJSONArray:@[
+        @{@"id":@"acct-1", @"label":@"SIM 1 · 移动", @"number":@"+86 13800138000", @"slot_index":@0, @"sub_id":@10, @"carrier_name":@"中国移动"},
+        @{@"id":@"acct-2", @"label":@"SIM 2 · 联通", @"number":@"18600186000", @"slot_index":@1, @"sub_id":@20, @"carrier_name":@"中国联通"},
+        @{@"id":@"acct-bad", @"label":@"BAD", @"slot_index":@YES, @"sub_id":@YES}
+    ]];
+    ASSIMSlot *s1 = slots[0], *s2 = slots[1], *sBad = slots[2];
+    check(slots.count == 3 && s1.slotIndex == 0 && s1.subID == 10 && [[s1 canonicalSlotTitle] isEqual:@"SIM 1"] &&
+          sBad.slotIndex == -1 && sBad.subID == -1, "sim slot metadata and boolean guard");
+
+    ASSMSMessage *rich = [ASSMSMessage fromJSON:@{
+        @"delivery_id":@"line-1", @"sender":@"10010", @"content":@"hi",
+        @"sim_slot":@"SIM 2", @"sim_sub_id":@20, @"sim_number":@"18600186000", @"sim_carrier":@"中国联通"
+    }];
+    rich.sourceAgentID = @"agent-1";
+    ASSMSMessage *malformedLine = [ASSMSMessage fromJSON:@{
+        @"delivery_id":@"line-2", @"sender":@"10086", @"content":@"hey",
+        @"sim_slot":@"SIM 1", @"sim_sub_id":@YES, @"sim_number":@"bad", @"sim_carrier":@"\n"
+    }];
+    malformedLine.sourceAgentID = @"agent-1";
+    check([[rich simLineLabel] isEqual:@"SIM 2 · 中国联通"] && [rich.simSubID isEqual:@20] &&
+          !malformedLine.simSubID && !malformedLine.simNumber && !malformedLine.simCarrier, "sms line metadata parsing");
+
+    NSData *archived = [NSKeyedArchiver archivedDataWithRootObject:rich];
+    ASSMSMessage *unarchived = [NSKeyedUnarchiver unarchiveObjectWithData:archived];
+    check([unarchived.simSubID isEqual:@20] && [unarchived.simNumber isEqual:@"18600186000"] &&
+          [unarchived.simCarrier isEqual:@"中国联通"], "sms line metadata NSCoding roundtrip");
+
+    [fm removeItemAtPath:history error:NULL];
+    store = [ASOfflineStore new];
+    ASSMSMessage *sparse = [ASSMSMessage fromJSON:@{@"delivery_id":@"enrich-1", @"sender":@"10010", @"content":@"one", @"sim_slot":@"SIM 2"}];
+    sparse.sourceAgentID = @"agent-1";
+    check([store commitInbox:@[sparse]].count == 1, "store sparse sms");
+    ASSMSMessage *enriched = [ASSMSMessage fromJSON:@{
+        @"delivery_id":@"enrich-1", @"sender":@"10010", @"content":@"one",
+        @"sim_slot":@"SIM 2", @"sim_sub_id":@20, @"sim_number":@"+8618600186000", @"sim_carrier":@"中国联通"
+    }];
+    enriched.sourceAgentID = @"agent-1";
+    [store commitInbox:@[enriched]];
+    ASSMSMessage *storedMsg = [store messagesForSender:@"10010"][0];
+    check([storedMsg.simSubID isEqual:@20] && [storedMsg.simCarrier isEqual:@"中国联通"], "enrich line metadata on same delivery");
+    check([store suggestedSIMSlotForSender:@"10010" agentID:@"agent-1" candidates:@[s1, s2]] == s2, "suggest reply SIM by line metadata");
+    check(![store suggestedSIMSlotForSender:@"10010" agentID:@"other-agent" candidates:@[s1, s2]], "do not suggest SIM across agents");
+
+    ASSMSMessage *legacySlot = [ASSMSMessage fromJSON:@{@"delivery_id":@"legacy-1", @"sender":@"10086", @"content":@"two", @"sim_slot":@"SIM 1"}];
+    legacySlot.sourceAgentID = @"agent-1";
+    [store commitInbox:@[legacySlot]];
+    check([store suggestedSIMSlotForSender:@"10086" agentID:@"agent-1" candidates:@[s1, s2]] == s1, "suggest legacy slot-only reply SIM");
+
+    ASSMSMessage *conflict = [ASSMSMessage fromJSON:@{
+        @"delivery_id":@"conflict-1", @"sender":@"95555", @"content":@"three",
+        @"sim_slot":@"SIM 1", @"sim_sub_id":@20
+    }];
+    conflict.sourceAgentID = @"agent-1";
+    [store commitInbox:@[conflict]];
+    check(![store suggestedSIMSlotForSender:@"95555" agentID:@"agent-1" candidates:@[s1, s2]], "refuse conflicting sub_id vs slot");
+    check([store appendOutgoingSMSTo:@"95588" content:@"sent" agentID:@"agent-1" slot:s2] &&
+          [[[store messagesForSender:@"95588"][0] simLineLabel] isEqual:@"SIM 2 · 中国联通"], "outgoing SMS stores chosen SIM metadata");
+
     [fm removeItemAtPath:root error:NULL];
     root = nil;
 

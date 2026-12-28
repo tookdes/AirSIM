@@ -256,6 +256,17 @@ static NSString *const kASKeepAliveKey      = @"airsim.ios6.voip_keepalive";
     return [self commitInbox:messages acknowledgedIDs:NULL];
 }
 
+static BOOL ASSMSLinesConflict(ASSMSMessage *a, ASSMSMessage *b) {
+    if (a.simSubID && b.simSubID && ![a.simSubID isEqual:b.simSubID]) return YES;
+    NSString *numA = [ASSMSMessage lineNumberKey:a.simNumber];
+    NSString *numB = [ASSMSMessage lineNumberKey:b.simNumber];
+    if (numA && numB && ![numA isEqualToString:numB]) return YES;
+    NSString *slotA = [ASSMSMessage canonicalSIMSlot:a.simSlot];
+    NSString *slotB = [ASSMSMessage canonicalSIMSlot:b.simSlot];
+    if (slotA && slotB && ![slotA isEqualToString:slotB]) return YES;
+    return NO;
+}
+
 - (NSArray *)commitInbox:(NSArray *)messages acknowledgedIDs:(NSArray **)ids {
     if (ids) *ids = @[];
     if (messages.count == 0) return @[];
@@ -279,9 +290,23 @@ static NSString *const kASKeepAliveKey      = @"airsim.ios6.voip_keepalive";
                 existing = byDelivery[[NSString stringWithFormat:@"%@:%@", m.sourceAgentID ?: @"", m.deliveryID]];
             }
             if (existing) {
-                if (existing.simSlot.length == 0 && m.simSlot.length > 0) {
-                    existing.simSlot = m.simSlot;
-                    changed = YES;
+                if (!ASSMSLinesConflict(existing, m)) {
+                    if (existing.simSlot.length == 0 && m.simSlot.length > 0) {
+                        existing.simSlot = m.simSlot;
+                        changed = YES;
+                    }
+                    if (!existing.simSubID && m.simSubID) {
+                        existing.simSubID = m.simSubID;
+                        changed = YES;
+                    }
+                    if (existing.simNumber.length == 0 && m.simNumber.length > 0) {
+                        existing.simNumber = m.simNumber;
+                        changed = YES;
+                    }
+                    if (existing.simCarrier.length == 0 && m.simCarrier.length > 0) {
+                        existing.simCarrier = m.simCarrier;
+                        changed = YES;
+                    }
                 }
                 if ((existing.sender.length == 0 || [existing.sender isEqual:@"未知号码"]) && m.sender.length > 0 && ![existing.sender isEqual:m.sender]) {
                     existing.sender = m.sender;
@@ -334,6 +359,69 @@ static NSString *const kASKeepAliveKey      = @"airsim.ios6.voip_keepalive";
     m.sourceAgentID = agentID;
     m.simSlot = simSlot;
     return [self commitInbox:@[m]].count == 1;
+}
+
+- (BOOL)appendOutgoingSMSTo:(NSString *)recipient content:(NSString *)content agentID:(NSString *)agentID slot:(ASSIMSlot *)slot {
+    if (!slot) {
+        return [self appendOutgoingSMSTo:recipient content:content agentID:agentID simSlot:nil];
+    }
+    ASSMSMessage *m = [[ASSMSMessage alloc] init];
+    m.deliveryID = [@"local-" stringByAppendingString:[[NSUUID UUID] UUIDString]];
+    m.sender = recipient ?: @"";
+    m.content = content ?: @"";
+    m.timestamp = [NSDate date];
+    m.isOutgoing = YES;
+    m.sourceAgentID = agentID;
+    m.simSlot = [slot canonicalSlotTitle] ?: slot.label;
+    if (slot.subID >= 0 && slot.subID < INT32_MAX) m.simSubID = @(slot.subID);
+    NSString *num = [slot.number stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([ASSMSMessage lineNumberKey:num]) m.simNumber = num;
+    NSString *carrier = [slot.carrierName stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (carrier.length > 0) m.simCarrier = carrier;
+    return [self commitInbox:@[m]].count == 1;
+}
+
+- (ASSIMSlot *)suggestedSIMSlotForSender:(NSString *)sender agentID:(NSString *)agentID candidates:(NSArray *)slots {
+    if (sender.length == 0 || agentID.length == 0 || slots.count == 0) return nil;
+    ASSMSMessage *latest = nil;
+    for (ASSMSMessage *m in [self messagesForSender:sender]) {
+        if (![m.sourceAgentID isEqualToString:agentID]) continue;
+        if (!latest || [m.timestamp compare:latest.timestamp] != NSOrderedAscending) {
+            latest = m;
+        }
+    }
+    if (!latest) return nil;
+    NSString *msgNum = [ASSMSMessage lineNumberKey:latest.simNumber];
+    NSNumber *msgSub = latest.simSubID;
+    NSString *msgSlot = [ASSMSMessage canonicalSIMSlot:latest.simSlot];
+    NSMutableArray *validCandidates = [NSMutableArray array];
+    for (ASSIMSlot *slot in slots) {
+        if ([slot isKindOfClass:[ASSIMSlot class]] && slot.slotID.length > 0) {
+            [validCandidates addObject:slot];
+        }
+    }
+    NSMutableArray *matches = [NSMutableArray array];
+    for (ASSIMSlot *slot in validCandidates) {
+        NSString *liveNum = [ASSMSMessage lineNumberKey:slot.number];
+        if (msgNum && liveNum && ![msgNum isEqualToString:liveNum]) continue;
+        NSNumber *liveSub = (slot.subID >= 0 && slot.subID < INT32_MAX) ? @(slot.subID) : nil;
+        if (msgSub && liveSub && ![msgSub isEqual:liveSub]) continue;
+        if (msgSub || msgNum) {
+            if ((msgSub && liveSub && [msgSub isEqual:liveSub]) ||
+                (msgNum && liveNum && [msgNum isEqualToString:liveNum])) {
+                [matches addObject:slot];
+            }
+        } else if (msgSlot && [msgSlot isEqualToString:[slot canonicalSlotTitle]]) {
+            [matches addObject:slot];
+        }
+    }
+    if (matches.count != 1) return nil;
+    ASSIMSlot *only = matches[0];
+    NSUInteger idCount = 0;
+    for (ASSIMSlot *slot in validCandidates) {
+        if ([slot.slotID isEqualToString:only.slotID]) idCount++;
+    }
+    return idCount == 1 ? only : nil;
 }
 
 - (BOOL)deleteSMSMatching:(BOOL (^)(ASSMSMessage *))matches {

@@ -23,7 +23,8 @@ CompatTest_FILES = CompatProtocol.m OfflineRegression.m \
 	../Sources/ASModels.m \
 	../Sources/ASVoBLEProtocol.m \
 	../Sources/ASVoWLANRoute.m \
-	../Sources/ASTLSTransport.m
+	../Sources/ASTLSTransport.m \
+	../Sources/ASSamsungPairingClient.m
 CompatTest_FRAMEWORKS = Foundation Security CFNetwork
 CompatTest_CFLAGS = -fobjc-arc -fblocks -Wno-deprecated-declarations -I../Vendor/mbedtls/include -I../Sources
 CompatTest_LDFLAGS = -Wl,-U,_objc_msgSend_stret -Wl,-U,__Unwind_SjLj_Register -Wl,-U,__Unwind_SjLj_Resume -Wl,-U,__Unwind_SjLj_Unregister -Wl,-U,___fixdfdi -Wl,-U,___fixunsdfdi -Wl,-U,___floatundidf -Wl,-U,___udivdi3 -Wl,-U,___udivsi3 -Wl,-U,___umodsi3 -L../Vendor/mbedtls/lib -lmbedtls -lmbedx509 -lmbedcrypto

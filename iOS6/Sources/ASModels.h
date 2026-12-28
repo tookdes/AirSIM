@@ -55,11 +55,17 @@ typedef NS_ENUM(NSInteger, ASActiveTransport) {
 @property (nonatomic, copy) NSString *slotID;
 @property (nonatomic, copy) NSString *label;
 @property (nonatomic, copy) NSString *number;
+@property (nonatomic, assign) NSInteger slotIndex;
+@property (nonatomic, assign) NSInteger subID;
+@property (nonatomic, copy) NSString *carrierName;
+@property (nonatomic, assign) BOOL isEmbedded;
 @property (nonatomic, assign) BOOL isDefault;
 @property (nonatomic, assign) BOOL isDefaultVoice;
 @property (nonatomic, assign) BOOL isDefaultSMS;
+- (NSString *)canonicalSlotTitle;
 - (NSString *)displayName;
 + (instancetype)fromJSON:(NSDictionary *)json;
++ (NSArray *)slotsFromJSONArray:(id)values;
 @end
 
 @interface ASPairedDevice : NSObject <NSCoding>
@@ -100,7 +106,13 @@ typedef NS_ENUM(NSInteger, ASActiveTransport) {
 @property (nonatomic, assign) BOOL isOutgoing;
 @property (nonatomic, copy) NSString *sourceAgentID;
 @property (nonatomic, copy) NSString *simSlot;
+@property (nonatomic, strong) NSNumber *simSubID;
+@property (nonatomic, copy) NSString *simNumber;
+@property (nonatomic, copy) NSString *simCarrier;
 - (NSString *)uniqueKey;
+- (NSString *)simLineLabel;
++ (NSString *)lineNumberKey:(NSString *)number;
++ (NSString *)canonicalSIMSlot:(NSString *)slot;
 + (instancetype)fromJSON:(NSDictionary *)json;
 @end
 
